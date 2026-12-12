@@ -16,7 +16,7 @@ EXPECTED_PARTITIONS = [
 
 
 def inspect(image, partitions, target):
-    expected = 'remote' if target == 'remote-scaffold' else target
+    expected = target
     def marker(name):
         values = set(re.findall(name.encode() + rb'=([^\x00\r\n]+)', image))
         if len(values) != 1:
@@ -39,8 +39,8 @@ def inspect(image, partitions, target):
         raise ValueError('实际分区表偏离冻结的正式布局')
     return {
         'version': marker('MIMIVENT_FIRMWARE_VERSION'),
-        'target': expected, 'experimental': target == 'remote-scaffold',
-        'phase': 'P1-development', 'imageBytes': len(image),
+        'target': expected, 'experimental': target == 'remote',
+        'phase': 'P3-hardware-validation-required' if target == 'remote' else 'development', 'imageBytes': len(image),
         'imageSha256': hashlib.sha256(image).hexdigest(),
         'partitionSha256': hashlib.sha256(partitions).hexdigest(),
         'partitionProfile': 'statistics-v2-ota-v1',
@@ -51,7 +51,7 @@ def inspect(image, partitions, target):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
-    parser.add_argument('--target', choices=['ble', 'nas', 'remote-scaffold'], required=True)
+    parser.add_argument('--target', choices=['ble', 'nas', 'remote'], required=True)
     parser.add_argument('--partition', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()

@@ -39,11 +39,14 @@ int main(){
  // 未开窗不能 begin
  assert(!strcmp(c.begin(owner,TX1,SID,CID,h1,1,0,save,nullptr),"BIND_WINDOW_CLOSED"));
  assert(!c.open(owner,0));
+ // 初始无授权；begin 起即拥有活跃候选，reset 后完全清零
+ assert(!c.hasServiceAuth());
  // 非法参数
  assert(!strcmp(c.begin(owner,"bad",SID,CID,h1,1,1,save,nullptr),"INVALID_REQUEST"));
  assert(!strcmp(c.begin(owner,TX1,"zz",CID,h1,1,1,save,nullptr),"INVALID_REQUEST"));
  // 生成候选
  assert(!c.begin(owner,TX1,SID,CID,h1,1,2,save,nullptr));
+ assert(c.hasServiceAuth());
  assert(c.active.candidate.used==kEntryCandidate);
  assert(c.active.candidate.stage==kStagePending);
  assert(c.active.active.used==kEntryEmpty);
@@ -108,6 +111,7 @@ int main(){
  // 清除全部
  assert(!c.reset(save,nullptr));
  assert(c.active.active.used==0 && c.active.candidate.used==0);
+ assert(!c.hasServiceAuth());
  // 损坏检测
  auto damaged=c.active; damaged.sequence=9; damaged.active.used=kEntryActive; damaged.active.stage=kStageActivated;
  memcpy(damaged.active.serviceId,SID,32); memcpy(damaged.active.credentialId,CID,32); seal(damaged);

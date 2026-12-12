@@ -128,12 +128,23 @@ bool parsePacket(const String& packet, ControlApiRequest* request) {
     const String automatic = formValue(body, "autoExhaustMs");
     const String manual = formValue(body, "manualExhaustMs");
     const String pause = formValue(body, "pauseMs");
-    TimingSettings parsedSettings{};
+    // 兼容旧版 App：未携带新增的活动确认字段时保留设备当前值。
+    TimingSettings parsedSettings = settingsStoreGet(request->profile);
     if (!controlApiParseTimeValue(startup, false, &parsedSettings.startupCooldownMs) ||
         !controlApiParseTimeValue(leave, true, &parsedSettings.leaveConfirmMs) ||
         !controlApiParseTimeValue(automatic, false, &parsedSettings.autoExhaustMs) ||
         !controlApiParseTimeValue(manual, false, &parsedSettings.manualExhaustMs) ||
         !controlApiParseTimeValue(pause, false, &parsedSettings.pauseMs)) {
+      return false;
+    }
+    const String activityDuration = formValue(body, "activityMinDurationMs");
+    const String activityTriggers = formValue(body, "activityMinTriggers");
+    if ((activityDuration.length() != 0 &&
+         !controlApiParseTimeValue(activityDuration, false,
+                                   &parsedSettings.activityMinDurationMs)) ||
+        (activityTriggers.length() != 0 &&
+         !controlApiParseActivityTriggerCount(activityTriggers,
+                                              &parsedSettings.activityMinTriggers))) {
       return false;
     }
     request->settings = parsedSettings;

@@ -94,6 +94,10 @@ class Core {
   bool window = false;
   using Save = bool (*)(const Record&, void*);
 
+  bool hasServiceAuth() const {
+    return active.active.used == kEntryActive || active.candidate.used == kEntryCandidate;
+  }
+
   void tick(uint32_t now) {
     if (window && uint32_t(now - windowAt) >= kTtlMs) window = false;
     if (active.candidate.used && active.candidate.stage == kStagePending &&

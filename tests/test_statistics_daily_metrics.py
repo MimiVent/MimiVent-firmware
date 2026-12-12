@@ -58,6 +58,10 @@ class StatisticsDailyMetricsTest(unittest.TestCase):
         self.assertEqual(row['cov30'], 0xFF)
         self.assertEqual(row['seg30'], 0)
         self.assertEqual(row['runtime29'], 300)
+        self.assertTrue(row['noFalseRollbackAfterPause'])
+        self.assertTrue(row['runtimeOverflowed'])
+        self.assertTrue(row['spanBucketOverflowed'])
+        self.assertTrue(row['realRollbackDetected'])
 
 
 if __name__ == '__main__':

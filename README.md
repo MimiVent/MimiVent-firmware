@@ -1,8 +1,10 @@
 # MimiVent
 
-> 本次拟发布版本：固件 `v0.7.1`，配套 App `v0.7.1+12`；NAS Gateway 配套版本 `v0.2.0`。BLE 与 NAS 固件可用于正式部署；Remote 目前仅提供开发脚手架，尚未实现 TLS 远程控制。构建目标与范围见 [P1 说明](docs/three-target-p1.md)。
+> 当前固件为 BLE / NAS / Remote `v0.7.2`，配套 App `v0.7.2+13` 和 NAS Gateway `v0.2.1`。最低 App 版本为 `v0.7.1`。
 
-ESP32-C3-DevKitM-1 单猫砂盆自动排风固件，通过 MimiVent App 的 BLE 或本地 NAS/MQTT 控制设备。当前基础方案使用 **1 个猫砂盆、1 个 PIR、1 台风机**；设备开机后先执行启动冷静期，再进入 PIR 自动感应。手机页面可查看 PIR/风机状态，临时强制开/关均可设定时长，另有需要二次确认的持续关闭锁。三通、第二段支管和第二个 PIR 是连接第二个猫砂盆时才需要的可选扩展，不属于当前基础方案的必需配件。本次拟发布固件为 `v0.7.1`，配套 App `v0.7.1+12`，最低 App 版本为 `v0.7.1`。设备端 HTTPS 已从源码和构建中移除。版本从上次正式版 `v0.7.0` 递增；开发测试版本号不作为发布基线。变化见 [CHANGELOG.md](CHANGELOG.md)。
+> BLE、NAS 与 Remote 固件分别面向蓝牙、局域网和远程 MQTT TLS。Remote 已验证远程控制、统计查询、Broker 重启恢复及 BLE OTA；WiFi/路由器断网恢复未验收，跨类型 OTA 暂不支持。构建目标与范围见 [P1 说明](docs/three-target-p1.md)。
+
+ESP32-C3-DevKitM-1 单猫砂盆自动排风固件，通过 MimiVent App 的 BLE、局域网 NAS/MQTT 或 Remote MQTT TLS 控制设备。当前基础方案使用 **1 个猫砂盆、1 个 PIR、1 台风机**；设备开机后先执行启动冷静期，再进入 PIR 自动感应。手机页面可查看 PIR/风机状态，临时强制开/关均可设定时长，另有需要二次确认的持续关闭锁。三通、第二段支管和第二个 PIR 是连接第二个猫砂盆时才需要的可选扩展，不属于当前基础方案的必需配件。设备端 HTTPS 已从源码和构建中移除。变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 项目启动前准备
 
@@ -165,7 +167,9 @@ arduino-cli upload \
 
 首次从旧分区布局迁移需经 USB 写入正确分区表；正常 OTA 不改分区表。不执行整片擦除，也不随意格式化统计分区。重启后检查串口版本、实际分区和下一 OTA 槽，随后验证 App 状态、控制、统计及网络恢复。
 
-仅 BLE 基线可用 `bash scripts/build_firmware.sh off` 编译。`on` 只启用配网，不包含 NAS/MQTT 控制；`read4k` 是完整 WiFi/MQTT 构建。
+使用 `bash scripts/build_firmware.sh ble` 构建蓝牙版，`bash scripts/build_firmware.sh nas` 构建局域网 MQTT 版。两者继续兼容旧构建参数 `off`、`on` 和 `read4k`。
+
+独立远程版使用 `bash scripts/build_firmware.sh remote`。它需要 ESP32 Arduino Core 3.3.12，首次构建会下载并校验与该 SDK 对应的 Mbed TLS 源码。构建脚本在临时目录重编译 TLS 记录层及证书校验组件，接收上限为 8 KiB、发送上限为 2 KiB；MQTT 单次输出缓冲另为 1536 B。Remote 使用现有的联网校时流程，在握手时校验证书有效期。Broker 发出的单条 TLS 记录需在 8 KiB 内，证书续期或更换 Broker 后应重新验收握手。Remote 直接连接公网 MQTT TLS，保留 BLE 控制和配置。当前证书链需能验证到固件内置的 ISRG Root X1。
 
 ## BLE OTA 升级与签名
 
@@ -255,10 +259,10 @@ PIR 模块自身输出 HIGH 的保持时间由模块电位器控制；软件离�
 
 ## 版本与兼容性
 
-- 本次拟发布版本：固件 `v0.7.1`，配套 App `v0.7.1+12`、NAS Gateway `v0.2.0`；设备要求 App 至少为 `v0.7.1`，App 最低支持固件为 `v0.7.1`。三端均从各自上次正式发布版本递增，开发构建版本号不参与计算。
+- 当前版本：固件 `v0.7.2`，配套 App `v0.7.2+13`、NAS Gateway `v0.2.1`；设备要求 App 至少为 `v0.7.1`，App 最低支持固件为 `v0.7.1`。三端均从各自上次正式发布版本递增，开发构建版本号不参与计算。
 - `FirmwareVersion.h` 是固件版本和最低 App 版本的来源。`v0.7.1` 引入单服务授权协议，旧版 App 不支持该协议；请先更新 App，再升级固件。
 - `v0.4.0` 引入 BLE v2、签名压缩/差分 OTA、续传、独立安装及 schema 4 统计；`v0.5.0` 增加 WiFi STA 配网与设备 HTTPS。本版移除设备 HTTPS，WiFi 控制、查询和校时改由 NAS/MQTT 提供。
-- 从 `v0.3.1` 旧分区及 BLE v1 首次迁移需 USB 烧录；NAS 固件需配套 App `v0.7.1+12` 与 Gateway `v0.2.0`。Remote TLS 远程控制及跨类型 OTA 尚未交付。
+- 从 `v0.3.1` 旧分区及 BLE v1 首次迁移需 USB 烧录；NAS 固件配套 App `v0.7.2+13` 与 Gateway `v0.2.1`。Remote 已验证控制、统计及 BLE OTA；路由器/WiFi 断网恢复未验收，跨类型 OTA 尚未交付。
 - 正式发布前同步本文件、`CHANGELOG.md` 和版本头文件，再创建提交及同名 tag；本地提交和 tag 不代表远程 Release 或安装包已上传。
 
 ## 后续扩展

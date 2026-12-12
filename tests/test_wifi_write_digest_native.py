@@ -22,12 +22,15 @@ class WriteDigestTest(unittest.TestCase):
 #include <vector>
 #include <memory>
 #include <new>
+#include <ctime>
 using nvs_handle_t=int;
 using esp_err_t=int;
 const char* esp_err_to_name(int code){return code==0?"ESP_OK":"MOCK_FAILURE";}
 constexpr int ESP_OK=0,NVS_READWRITE=1;
 std::map<std::string,std::vector<uint8_t>> blobs;
 bool failCommit=false;
+time_t fakeUtc=1700000001;
+time_t time(time_t* out){if(out)*out=fakeUtc;return fakeUtc;}
 int nvs_open(const char*,int,nvs_handle_t* out){*out=1;return 0;}
 int nvs_get_blob(int,const char* key,void* out,size_t* length){
  auto found=blobs.find(key);if(found==blobs.end())return -1;
@@ -59,9 +62,26 @@ template<size_t N> void installLegacy(){
  for(size_t i=0;i<sizeof(old);++i){hash^=bytes[i];hash*=16777619u;}
  old.checksum=hash;blobs.clear();files.clear();blobs["req-a"]={bytes,bytes+sizeof(old)};
 }
+void installPrevious(){
+ PreviousPersistSlot old{};old.seq=23;
+ auto& record=old.items[0];assert(packId(firstId,record.id,true));
+ assert(packId(phone,record.token,false));strcpy(record.path,"/api/timed");
+ record.code=200;record.used=1;record.bodyHash[0]=7;record.hasBodyHash=1;
+ old.checksum=checksumOf(old);files.clear();blobs.clear();
+ auto* bytes=reinterpret_cast<uint8_t*>(&old);
+ files["/wifi-requests-b.bin"]={bytes,bytes+sizeof(old)};
+}
 int main(){
  uint8_t onHash[32]{},offHash[32]{};onHash[0]=1;offHash[0]=2;
- reboot();int slot=beginWrite(firstId,phone,"/api/timed",onHash,100);
+ int slot=-1;
+ installPrevious();reboot();
+ assert(writes[0].used&&writes[0].code==200&&!strcmp(writes[0].id,"00000001-abcd-4000-8000-000000000abc"));
+ assert(writes[0].createdAtUtc==0&&writes[0].hasBodyHash&&writes[0].bodyHash[0]==7);
+ slot=beginWrite(secondId,phone,"/api/timed",onHash,100);assert(slot==1);
+ PersistSlot migrated{};assert(readSlot("req-a",migrated)&&migrated.items[0].createdAtUtc==fakeUtc);
+ reboot();assert(writes[0].createdAtUtc==fakeUtc&&writes[1].createdAtUtc==fakeUtc);
+ files.clear();blobs.clear();
+ reboot();slot=beginWrite(firstId,phone,"/api/timed",onHash,100);
  assert(slot==0);completeWrite(slot,200,"{}");
  assert(writeConflict(writes[0],"/api/timed",onHash)==nullptr);
  assert(!strcmp(writeConflict(writes[0],"/api/timed",offHash),"REQUEST_ID_CONFLICT"));
@@ -92,14 +112,17 @@ int main(){
  assert(files==protectedWrites);assert(findWrite(firstId,phone)==0);
  fakeMillis=1234;reboot();
  assert(writes[0].at==1234&&findWrite(firstId,phone)==0);
- assert(beginWrite(nextId,phone,"/api/timed",offHash,1234+kWriteRetentionMs)==-2);
+ // UTC age, not millis from the latest boot, governs persisted records.
+ fakeUtc+=599;assert(beginWrite(nextId,phone,"/api/timed",offHash,1234+kWriteRetentionMs*2)==-2);
  assert(findWrite(firstId,phone)==0);
- // 再次重启也不能用 boot=0 提前回收；运行满保护期后才可让出槽位。
+ // Multiple reboots do not restart a valid persisted retention clock.
  fakeMillis=3;reboot();
  assert(beginWrite(nextId,phone,"/api/timed",offHash,4)==-2);
+ fakeUtc+=1;
  const auto previous=writes[0];spiffsWriteFailure=true;
  assert(beginWrite(nextId,phone,"/api/timed",offHash,700000)==-1);
  assert(!memcmp(&previous,&writes[0],sizeof(previous)));spiffsWriteFailure=false;
+ // At the actual UTC retention boundary the oldest record becomes reusable.
  assert(beginWrite(nextId,phone,"/api/timed",offHash,700000)==0);
  assert(writeConflict(writes[0],"/api/timed",offHash)==nullptr);
  uint8_t packed[16];char text[37];
@@ -107,6 +130,16 @@ int main(){
  assert(!strcmp(text,"00000001-abcd-4000-8000-000000000abc"));
  assert(!packId("bad",packed,true));
  assert(sizeof(PersistSlot)<=sizeof(LegacyPersistSlot<32>));
+ // Persisted UTC survives a restart and is copied into the recovered record.
+ reboot();assert(writes[0].createdAtUtc==fakeUtc&&writes[1].createdAtUtc==fakeUtc-600);
+ // If wall time is unavailable, retain the bounded monotonic startup grace.
+ fakeUtc=0;fakeMillis=10;files.clear();blobs.clear();reboot();
+ for(size_t i=0;i<kWriteCapacity;++i){char id[37];snprintf(id,sizeof(id),"%08x-0000-4000-8000-000000000000",unsigned(i+100));
+  assert(beginWrite(id,phone,"/api/timed",onHash,fakeMillis)==int(i));}
+ fakeMillis=20;reboot();
+ assert(beginWrite(nextId,phone,"/api/timed",offHash,fakeMillis)==-2);
+ fakeMillis+=kWriteRetentionMs+1;
+ assert(beginWrite(nextId,phone,"/api/timed",offHash,fakeMillis)==0);
 }
 '''
         compiler = shutil.which('clang++') or shutil.which('c++')

@@ -45,3 +45,4 @@ void controlApiUnlock();
 ControlApiResponse controlApiDispatch(const ControlApiRequest& request);
 // 将 HTTP 表单/BLE 协议中的毫秒值严格解析为当前配置允许的时间选项。
 bool controlApiParseTimeValue(const String& value, bool allowZero, unsigned long* parsedValue);
+bool controlApiParseActivityTriggerCount(const String& value, uint8_t* parsedValue);

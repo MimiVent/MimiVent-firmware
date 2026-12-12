@@ -15,6 +15,8 @@ struct TimingSettings {
   unsigned long autoExhaustMs;
   unsigned long manualExhaustMs;
   unsigned long pauseMs;
+  unsigned long activityMinDurationMs;
+  uint8_t activityMinTriggers;
 };
 
 // 从 NVS 载入正式/DEV 时序；缺少或无效的值使用内置默认值。
@@ -31,6 +33,8 @@ bool settingsStoreReset(TimingProfile profile);
 
 // 公共时间选项校验；离开确认可允许 0，其余时长必须大于 0。
 bool settingsStoreIsAllowedTime(unsigned long valueMs, bool allowZero);
+bool settingsStoreIsAllowedActivityDuration(unsigned long valueMs);
+bool settingsStoreIsAllowedActivityTriggerCount(uint8_t value);
 
 // 网页/API 使用的配置名称转换。
 const char* settingsStoreProfileName(TimingProfile profile);

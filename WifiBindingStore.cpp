@@ -2,6 +2,7 @@
 #if MIMIVENT_ENABLE_WIFI && MIMIVENT_WIFI_READ_CONTROL
 #include "WifiBindingCore.h"
 #include "WifiControlLease.h"
+#include "WifiMqttTransport.h"
 #include "WifiStorageBudget.h"
 #include "OtaCheckpointStore.h"
 #include <WiFi.h>
@@ -97,7 +98,13 @@ void wifiBindingBegin() {
   iteratorResult=nvs_entry_next(&iterator);
  }
  nvs_release_iterator(iterator);
- if(nvs_open("mv-bindings",NVS_READWRITE,&storage)!=ESP_OK){storeState="STORAGE_UNAVAILABLE";return;}
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+ // Remote 与 NAS 的 Gateway 各自授权；换构建目标时保留另一端的记录。
+ const char* serviceNamespace="mv-rmt-bind";
+#else
+ const char* serviceNamespace="mv-bindings";
+#endif
+ if(nvs_open(serviceNamespace,NVS_READWRITE,&storage)!=ESP_OK){storeState="STORAGE_UNAVAILABLE";return;}
  storageOpen=true;Record a{},b{};bool ae=false,be=false;
  if(!load("svc-a",a,ae)||!load("svc-b",b,be)){storeState="RECORD_UNREADABLE";return;}
  const bool av=ae&&valid(a),bv=be&&valid(b);
@@ -130,6 +137,13 @@ void wifiBindingUpdate(){
  if(!ready)return;core.tick(millis());publish();
 }
 bool wifiBindingReady(){return ready;}
+bool wifiBindingHasServiceAuth(){
+ if(!ready)return false;
+ portENTER_CRITICAL(&mux);
+ const bool hasAuth=authSnapshot.active.used==kEntryActive||authSnapshot.candidate.used==kEntryCandidate;
+ portEXIT_CRITICAL(&mux);
+ return hasAuth;
+}
 const char* wifiBindingState(){return storeState;}
 const char* wifiBindingDeviceId(){return hardwareDeviceId;}
 WifiAuthorization wifiBindingAuthorize(const char* token,uint32_t now){
@@ -239,7 +253,12 @@ String wifiBindingRequest(cJSON* root,const char* owner){
   if(strcmp(field(root,"confirm"),"CLEAR_SERVICE"))failure="CONFIRMATION_REQUIRED";
   else{
    failure=core.reset(save,nullptr);
-   if(!failure){wifiControlLeaseReset();cJSON_AddStringToObject(out,"state","cleared");}
+   if(!failure){
+    publish();
+    wifiControlLeaseReset();
+    wifiMqttOnServiceCleared();
+    cJSON_AddStringToObject(out,"state","cleared");
+   }
   }
  }else if(!strcmp(op,"wifi.service.verify")){
   // 无副作用只读核验：Gateway 用有效凭据调用，确认设备端授权与网络已就绪。

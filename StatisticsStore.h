@@ -39,6 +39,8 @@ bool statisticsStoreSetClockFromSource(uint32_t unixSeconds, int16_t utcOffsetMi
                                        StatisticsClockSource source);
 bool statisticsStoreClockSyncSafe();
 bool statisticsStoreHasClock();
+// 主动采样系统时间与单调时间偏差，供 SNTP 同步与主循环及时捕获时钟回拨。
+void statisticsStoreObserveClock();
 // 最近一次在当前设备运行周期内成功接受的校时来源。
 const char* statisticsStoreClockSyncSource();
 // 统计时区是否已由手机/授权初始化流程固定；NAS 不得初始化该偏移。
@@ -49,6 +51,10 @@ const char* statisticsStoreDeviceId();
 const char* statisticsStoreDataEpoch();
 const char* statisticsStoreBootId();
 void statisticsStoreRecordActivity(uint16_t mergeGapSeconds);
+// 活动经阈值确认后按候选开始时刻入账，避免把确认延迟算进事件日期/时段。
+void statisticsStoreRecordActivityAt(uint16_t mergeGapSeconds, uint32_t occurredAtMs);
+void statisticsStoreSetActivityOngoing(bool ongoing);
+void statisticsStoreFinishActivity(uint32_t endedAtMs);
 void statisticsStoreRecordTimedPause(unsigned long durationMs);
 void statisticsStoreRecordLockedOff();
 void statisticsStoreRecordAutoResume();

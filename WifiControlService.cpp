@@ -6,6 +6,7 @@
 #include "WifiBindingStore.h"
 #include "WifiControlLease.h"
 #include "WifiDeviceIdentity.h"
+#include <time.h>
 #include <SPIFFS.h>
 #include <nvs.h>
 #include <freertos/FreeRTOS.h>
@@ -38,7 +39,7 @@ bool rateAllowed(const char* id,uint32_t now){
 }
 
 struct WriteRecord {
- char id[37]; char token[33]; char path[16]; uint16_t code; uint32_t at; bool used; uint8_t boot;
+ char id[37]; char token[33]; char path[16]; uint16_t code; uint32_t at; uint32_t createdAtUtc; bool used; uint8_t boot;
  uint8_t bodyHash[32]; bool hasBodyHash;
 };
 constexpr size_t kWriteCapacity=32;
@@ -46,7 +47,14 @@ constexpr uint32_t kWriteRetentionMs=600000UL;
 WriteRecord writes[kWriteCapacity]{};
 struct PersistRecord {
  uint8_t id[16]; uint8_t token[16]; char path[16]; uint16_t code; uint8_t used;
+ uint8_t bodyHash[32]; uint8_t hasBodyHash; uint32_t createdAtUtc;
+};
+struct PreviousPersistRecord {
+ uint8_t id[16]; uint8_t token[16]; char path[16]; uint16_t code; uint8_t used;
  uint8_t bodyHash[32]; uint8_t hasBodyHash;
+};
+struct PreviousPersistSlot {
+ uint32_t seq; uint32_t checksum; PreviousPersistRecord items[kWriteCapacity];
 };
 struct LegacyPersistRecord {
  char id[37]; char token[33]; char path[16]; uint16_t code; uint8_t used;
@@ -56,9 +64,28 @@ struct PersistSlot {
 };
 template<size_t N> struct LegacyPersistSlot {uint32_t seq;uint32_t checksum;LegacyPersistRecord items[N];};
 static_assert(sizeof(PersistSlot)<=sizeof(LegacyPersistSlot<32>),"request digest storage must fit the previous NVS budget");
+static_assert(sizeof(PersistRecord)==sizeof(PreviousPersistRecord)+sizeof(uint32_t),
+              "request UTC timestamp layout changed; old slots require migration");
 nvs_handle_t persistHandle=0;
 bool persistOpen=false,persistLoaded=false;
 uint32_t persistSeq=0;
+uint32_t trustedUtcNow(){
+ const time_t now=time(nullptr);
+ return now>1700000000?static_cast<uint32_t>(now):0;
+}
+bool writeExpired(const WriteRecord& record,uint32_t nowMs,uint32_t nowUtc){
+ if(!record.used)return false;
+ if(record.createdAtUtc&&nowUtc){
+  const uint32_t age=uint32_t(nowUtc-record.createdAtUtc);
+  // Signed range check treats a backwards clock adjustment as not expired.
+  if(static_cast<int32_t>(age)>=0&&age>=kWriteRetentionMs/1000UL)return true;
+  return false;
+ }
+ // Without trustworthy wall time, retain the existing conservative startup
+ // grace period. It can restart after another reboot, but will not deadlock
+ // control indefinitely while the time source is unavailable.
+ return uint32_t(nowMs-record.at)>kWriteRetentionMs;
+}
 bool packId(const char* text,uint8_t* out,bool uuid){
  const size_t length=uuid?36:32;
  if(strnlen(text,length+1)!=length)return false;
@@ -79,10 +106,23 @@ void unpackId(const uint8_t* packed,char* out,bool uuid){
  }
  out[position]='\0';
 }
-uint32_t checksumOf(const PersistSlot& slot){
+template<typename T> uint32_t checksumOf(const T& slot){
  const uint8_t* p=reinterpret_cast<const uint8_t*>(&slot);uint32_t hash=2166136261u;
  for(size_t i=0;i<sizeof(slot);++i){hash^=p[i];hash*=16777619u;}
  return hash;
+}
+bool convertPreviousSlot(PreviousPersistSlot& old,PersistSlot& slot){
+ const uint32_t expected=old.checksum;old.checksum=0;
+ if(checksumOf(old)!=expected)return false;
+ slot={};slot.seq=old.seq;
+ for(size_t i=0;i<kWriteCapacity;++i){
+  const auto& source=old.items[i];auto& target=slot.items[i];
+  target.used=source.used;target.code=source.code;
+  memcpy(target.id,source.id,sizeof(target.id));memcpy(target.token,source.token,sizeof(target.token));
+  memcpy(target.path,source.path,sizeof(target.path));memcpy(target.bodyHash,source.bodyHash,sizeof(target.bodyHash));
+  target.hasBodyHash=source.hasBodyHash;
+ }
+ slot.checksum=checksumOf(slot);return true;
 }
 template<size_t N> bool readLegacySlot(const char* key,PersistSlot& slot,size_t length){
  std::unique_ptr<LegacyPersistSlot<N>> storage(new(std::nothrow) LegacyPersistSlot<N>{});
@@ -104,7 +144,13 @@ bool readSlot(const char* key,PersistSlot& slot){
  const char* path=!strcmp(key,"req-a")?"/wifi-requests-a.bin":"/wifi-requests-b.bin";
  File file=SPIFFS.open(path,FILE_READ);
  if(file){
-  const bool read=file.size()==sizeof(slot)&&file.read(reinterpret_cast<uint8_t*>(&slot),sizeof(slot))==sizeof(slot);
+  const size_t size=file.size();
+  if(size==sizeof(PreviousPersistSlot)){
+   PreviousPersistSlot previous{};
+   const bool read=file.read(reinterpret_cast<uint8_t*>(&previous),sizeof(previous))==sizeof(previous);
+   file.close();return read&&convertPreviousSlot(previous,slot);
+  }
+  const bool read=size==sizeof(slot)&&file.read(reinterpret_cast<uint8_t*>(&slot),sizeof(slot))==sizeof(slot);
   file.close();if(!read)return false;
   const uint32_t expected=slot.checksum;slot.checksum=0;
   const bool valid=expected==checksumOf(slot);slot.checksum=expected;return valid;
@@ -112,6 +158,11 @@ bool readSlot(const char* key,PersistSlot& slot){
  if(!persistOpen)return false;
  size_t length=0;
  if(nvs_get_blob(persistHandle,key,nullptr,&length)!=ESP_OK)return false;
+ if(length==sizeof(PreviousPersistSlot)){
+  PreviousPersistSlot previous{};
+  if(nvs_get_blob(persistHandle,key,&previous,&length)!=ESP_OK)return false;
+  return convertPreviousSlot(previous,slot);
+ }
  if(length==sizeof(LegacyPersistSlot<8>))return readLegacySlot<8>(key,slot,length);
  if(length==sizeof(LegacyPersistSlot<32>))return readLegacySlot<32>(key,slot,length);
  if(length!=sizeof(slot)||nvs_get_blob(persistHandle,key,&slot,&length)!=ESP_OK)return false;
@@ -141,9 +192,12 @@ void loadWrites(){
   WriteRecord& w=writes[i];memset(&w,0,sizeof(w));
   unpackId(p.id,w.id,true);unpackId(p.token,w.token,false);
   strncpy(w.path,p.path,sizeof(w.path)-1);w.code=p.code;w.used=true;w.at=now;w.boot=0;
+  w.createdAtUtc=p.createdAtUtc;
   memcpy(w.bodyHash,p.bodyHash,sizeof(w.bodyHash));w.hasBodyHash=p.hasBodyHash==1;
  }
- Serial.printf("[wifi-write] restored %u request records\n",(unsigned)persistSeq);
+ size_t restored=0;for(const auto& record:writes)if(record.used)++restored;
+ Serial.printf("[wifi-write] restored %u request records seq=%lu\n",
+               static_cast<unsigned>(restored),static_cast<unsigned long>(persistSeq));
 }
 bool saveWrites(){
  // 恢复失败时不能覆盖未知历史；等待启动流程重试恢复。
@@ -165,6 +219,7 @@ bool saveWrites(){
   }
   strncpy(p.path,w.path,sizeof(p.path)-1);p.code=w.code;p.used=1;
   memcpy(p.bodyHash,w.bodyHash,sizeof(p.bodyHash));p.hasBodyHash=w.hasBodyHash?1:0;
+  p.createdAtUtc=w.createdAtUtc;
  }
  slot.checksum=checksumOf(slot);
  // 与统计快照使用不同文件名；只覆盖非当前槽，断电时保留上一份完整记录。
@@ -186,6 +241,18 @@ bool saveWrites(){
   nvs_close(persistHandle);persistHandle=0;persistOpen=false;
  }
  return true;
+}
+bool backfillMissingWriteTimes(uint32_t nowUtc){
+ if(!nowUtc)return true;
+ bool changed=false;bool updated[kWriteCapacity]{};
+ for(size_t i=0;i<kWriteCapacity;++i)if(writes[i].used&&!writes[i].createdAtUtc){
+  writes[i].createdAtUtc=nowUtc;updated[i]=true;changed=true;
+ }
+ if(!changed)return true;
+ if(saveWrites())return true;
+ for(size_t i=0;i<kWriteCapacity;++i)if(updated[i])writes[i].createdAtUtc=0;
+ Serial.println("[wifi-write] legacy timestamp migration failed");
+ return false;
 }
 
 String formValue(const String& body,const char* key){
@@ -217,23 +284,28 @@ const char* writeConflict(const WriteRecord& record,const char* path,const uint8
  return memcmp(record.bodyHash,digest,32)?"REQUEST_ID_CONFLICT":nullptr;
 }
 int beginWrite(const char* id,const char* token,const char* path,const uint8_t* digest,uint32_t now){
+ const uint32_t nowUtc=trustedUtcNow();
+ // Older snapshots have no UTC field and therefore need a conservative one-time
+ // migration. Starting their retention clock when trusted time first becomes
+ // available preserves one full retry window without resetting it on every boot.
+ if(!backfillMissingWriteTimes(nowUtc))return -1;
  int slot=-1;
  for(size_t i=0;i<kWriteCapacity;++i)if(!writes[i].used){slot=i;break;}
  if(slot<0){
   // 恢复记录仍可能对应 App 保存的待确认请求；重启后至少保留完整去重窗口，
   // 不因 boot=0 就立即覆盖，避免已执行命令被相同 requestId 再次执行。
   for(size_t i=0;i<kWriteCapacity;++i)
-   if(!writes[i].boot&&uint32_t(now-writes[i].at)>kWriteRetentionMs){slot=i;break;}
+   if(!writes[i].boot&&writeExpired(writes[i],now,nowUtc)){slot=i;break;}
  }
  if(slot<0){
-  for(size_t i=0;i<kWriteCapacity;++i)if(uint32_t(now-writes[i].at)>kWriteRetentionMs){slot=i;break;}
+  for(size_t i=0;i<kWriteCapacity;++i)if(writeExpired(writes[i],now,nowUtc)){slot=i;break;}
  }
  // 终态也可能丢失 ACK，不能在保护期内提前淘汰；否则同编号重试会重复执行。
  if(slot<0)return -2;
  const WriteRecord previous=writes[slot];
  WriteRecord& w=writes[slot];memset(&w,0,sizeof(w));
  strncpy(w.id,id,sizeof(w.id)-1);strncpy(w.token,token,sizeof(w.token)-1);
- strncpy(w.path,path,sizeof(w.path)-1);w.code=0;w.at=now;w.used=true;w.boot=1;
+ strncpy(w.path,path,sizeof(w.path)-1);w.code=0;w.at=now;w.createdAtUtc=nowUtc;w.used=true;w.boot=1;
  memcpy(w.bodyHash,digest,sizeof(w.bodyHash));w.hasBodyHash=true;
  if(!saveWrites()){writes[slot]=previous;return -1;}
  return slot;
@@ -266,7 +338,21 @@ void wifiControlServiceUpdate() {
     commandMutex = xSemaphoreCreateMutex();
     if (commandMutex) Serial.println("[wifi-control] command mutex recovered");
   }
-  if (persistLoaded) return;
+  if (persistLoaded) {
+    static uint32_t lastBackfillAttempt = 0;
+    static bool backfillFailed = false;
+    if ((!backfillFailed || uint32_t(now - lastBackfillAttempt) >= 5000UL) &&
+        commandMutex && xSemaphoreTake(commandMutex, 0) == pdTRUE) {
+      if (backfillMissingWriteTimes(trustedUtcNow())) {
+        backfillFailed = false;
+      } else {
+        backfillFailed = true;
+        lastBackfillAttempt = now;
+      }
+      xSemaphoreGive(commandMutex);
+    }
+    return;
+  }
   static uint32_t lastRestoreAttempt = 0;
   if (uint32_t(now - lastRestoreAttempt) < 5000UL) return;
   lastRestoreAttempt = now;
@@ -327,12 +413,17 @@ bool wifiControlServiceCommand(const char* token,const char* requestId,const cha
  request.replace=formValue(bodyText,"replace")=="1";request.switchProfile=formValue(bodyText,"switchProfile")=="1";
  if(settingsPath){
   request.hasSettings=true;
+  request.settings=settingsStoreGet(request.profile);
   const bool valid=controlApiParseTimeValue(formValue(bodyText,"startupCooldownMs"),false,&request.settings.startupCooldownMs)&&
    controlApiParseTimeValue(formValue(bodyText,"leaveConfirmMs"),true,&request.settings.leaveConfirmMs)&&
    controlApiParseTimeValue(formValue(bodyText,"autoExhaustMs"),false,&request.settings.autoExhaustMs)&&
    controlApiParseTimeValue(formValue(bodyText,"manualExhaustMs"),false,&request.settings.manualExhaustMs)&&
    controlApiParseTimeValue(formValue(bodyText,"pauseMs"),false,&request.settings.pauseMs);
-  if(!valid){completeWrite(pendingSlot,400,"{\"error\":\"INVALID_SETTINGS\"}");*statusCode=400;*responseBody="{\"error\":\"INVALID_SETTINGS\"}";return true;}
+  const String activityDuration=formValue(bodyText,"activityMinDurationMs");
+  const String activityTriggers=formValue(bodyText,"activityMinTriggers");
+  const bool activityValid=(activityDuration.length()==0||controlApiParseTimeValue(activityDuration,false,&request.settings.activityMinDurationMs))&&
+   (activityTriggers.length()==0||controlApiParseActivityTriggerCount(activityTriggers,&request.settings.activityMinTriggers));
+  if(!valid||!activityValid){completeWrite(pendingSlot,400,"{\"error\":\"INVALID_SETTINGS\"}");*statusCode=400;*responseBody="{\"error\":\"INVALID_SETTINGS\"}";return true;}
  }
  const auto result=controlApiDispatch(request);
  completeWrite(pendingSlot,result.statusCode,result.body.c_str());

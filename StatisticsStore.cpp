@@ -231,6 +231,10 @@ uint32_t lastActivityAtMs = 0;
 uint32_t lastClockSyncAtMs = 0;
 StatisticsClockSource lastClockSyncSource = StatisticsClockSource::kPhone;
 bool hasClockSyncSource = false;
+uint32_t lastObservedWallEpoch = 0;
+StatisticsClockMonitor clockMonitor{};
+bool clockRollbackFlagPending = false;
+bool ongoingActivityPresent = false;
 
 void updateDataEpoch(const uint8_t* epoch) {
   for (size_t i = 0; i < 16; ++i) {
@@ -276,22 +280,29 @@ struct EventTimestamp {
   bool clockWentBackwards = false;
 };
 
-EventTimestamp eventTimestamp() {
+EventTimestamp eventTimestampAt(uint32_t atMs) {
+  const uint32_t sampleNowMs = millis();
   const uint32_t epoch = currentEpoch();
   if (epoch) {
-    bool wentBackwards = false;
-    if (eventCount != 0) {
-      const EventRecord& previous = events[eventCount - 1];
-      if (previous.unixSeconds && !eventIsUnsynced(previous)) {
-        const uint64_t previousEnd = static_cast<uint64_t>(previous.unixSeconds) +
-            ((previous.state == kActive) ? 0 : previous.durationSeconds);
-        wentBackwards = epoch < previousEnd;
-      }
+    const uint32_t elapsedSeconds = uint32_t(sampleNowMs - atMs) / 1000UL;
+    const uint32_t occurredAt = elapsedSeconds <= epoch ? epoch - elapsedSeconds : epoch;
+    // 用单调时间补偿墙上时钟，避免长间隔期间出现数分钟回拨却被新 epoch>旧 epoch 掩盖。
+    const bool rolledBack = clockMonitor.observe(
+        epoch, sampleNowMs, static_cast<int32_t>(timezoneOffsetMinutes) * 60,
+        timezoneInitialized);
+    bool wentBackwards = clockRollbackFlagPending || rolledBack;
+    if (wentBackwards) {
+      persistentFlags |= kHeaderFlagClockWentBackwards;
     }
-    return EventTimestamp{epoch, false, wentBackwards};
+    clockRollbackFlagPending = false;
+    lastObservedWallEpoch = epoch;
+    return EventTimestamp{occurredAt, false, wentBackwards};
   }
-  return EventTimestamp{static_cast<uint32_t>(millis() / 1000UL), true, false};
+  clockMonitor.monotonicMs(sampleNowMs);
+  return EventTimestamp{static_cast<uint32_t>(atMs / 1000UL), true, false};
 }
+
+EventTimestamp eventTimestamp() { return eventTimestampAt(millis()); }
 
 bool mountStatisticsFilesystem() {
   Preferences preferences;
@@ -410,13 +421,15 @@ void addRuntimeToDaily(uint32_t startEpoch, uint64_t durationSeconds) {
     if (day) {
       const uint8_t hour = (localEpoch % kSecondsPerDay) / 3600;
       const uint64_t total = static_cast<uint64_t>(day->runtimeBuckets[hour]) + sliceSeconds;
-      if (total > UINT32_MAX) {
-        day->runtimeBuckets[hour] = UINT32_MAX;
+      if (total > UINT16_MAX) {
+        day->runtimeBuckets[hour] = static_cast<uint16_t>(UINT16_MAX);
         day->overflowFlags |= kMetricRuntime;
         day->metricCoverage &= static_cast<uint8_t>(~kMetricRuntime);
       } else {
-        day->runtimeBuckets[hour] = static_cast<uint32_t>(total);
-        day->metricCoverage |= kMetricRuntime;
+        day->runtimeBuckets[hour] = static_cast<uint16_t>(total);
+        if (!(day->overflowFlags & kMetricRuntime)) {
+          day->metricCoverage |= kMetricRuntime;
+        }
       }
     }
     cursor += sliceSeconds;
@@ -543,7 +556,9 @@ void addActivityTriggerToDaily(uint32_t epoch, bool newSegment) {
   const uint32_t hour = localHourOfEpoch(epoch);
   if (day->activityCount < UINT16_MAX) {
     ++day->activityCount;
-    day->metricCoverage |= kMetricActivityCount;
+    if (!(day->overflowFlags & kMetricActivityCount)) {
+      day->metricCoverage |= kMetricActivityCount;
+    }
   } else {
     day->overflowFlags |= kMetricActivityCount;
     day->metricCoverage &= static_cast<uint8_t>(~kMetricActivityCount);
@@ -551,7 +566,9 @@ void addActivityTriggerToDaily(uint32_t epoch, bool newSegment) {
   if (hour < 24) {
     if (day->activityTriggerBuckets[hour] < UINT16_MAX) {
       ++day->activityTriggerBuckets[hour];
-      day->metricCoverage |= kMetricActivityTriggerBuckets;
+      if (!(day->overflowFlags & kMetricActivityTriggerBuckets)) {
+        day->metricCoverage |= kMetricActivityTriggerBuckets;
+      }
     } else {
       day->overflowFlags |= kMetricActivityTriggerBuckets;
       day->metricCoverage &= static_cast<uint8_t>(~kMetricActivityTriggerBuckets);
@@ -563,11 +580,18 @@ void addActivityTriggerToDaily(uint32_t epoch, bool newSegment) {
   // 新段的跨度从 0 开始，"零跨度"是确定的事实而不是未知值，
   // 因此这里就把跨度覆盖位置起来；否则单次触发当天会被读成"跨度不可用"。
   if (promotable) {
-    day->metricCoverage |= static_cast<uint8_t>(kMetricActivitySpanSeconds | kMetricActivitySpanBuckets);
+    if (!(day->overflowFlags & kMetricActivitySpanSeconds)) {
+      day->metricCoverage |= kMetricActivitySpanSeconds;
+    }
+    if (!(day->overflowFlags & kMetricActivitySpanBuckets)) {
+      day->metricCoverage |= kMetricActivitySpanBuckets;
+    }
   }
   if (day->activitySegmentCount < UINT16_MAX) {
     ++day->activitySegmentCount;
-    if (promotable) day->metricCoverage |= kMetricActivitySegmentCount;
+    if (promotable && !(day->overflowFlags & kMetricActivitySegmentCount)) {
+      day->metricCoverage |= kMetricActivitySegmentCount;
+    }
   } else {
     day->overflowFlags |= kMetricActivitySegmentCount;
     day->metricCoverage &= static_cast<uint8_t>(~kMetricActivitySegmentCount);
@@ -575,7 +599,9 @@ void addActivityTriggerToDaily(uint32_t epoch, bool newSegment) {
   if (hour < 24) {
     if (day->activitySegmentBuckets[hour] < UINT16_MAX) {
       ++day->activitySegmentBuckets[hour];
-      if (promotable) day->metricCoverage |= kMetricActivitySegmentBuckets;
+      if (promotable && !(day->overflowFlags & kMetricActivitySegmentBuckets)) {
+        day->metricCoverage |= kMetricActivitySegmentBuckets;
+      }
     } else {
       day->overflowFlags |= kMetricActivitySegmentBuckets;
       day->metricCoverage &= static_cast<uint8_t>(~kMetricActivitySegmentBuckets);
@@ -583,31 +609,51 @@ void addActivityTriggerToDaily(uint32_t epoch, bool newSegment) {
   }
 }
 
-// 把 [from, to) 这段已确认的活动跨度按本地日/小时切开累加。
-// 只累计增量，绝不重算整段，避免延长时重复入账。
-void addActivitySpanToDaily(uint32_t from, uint32_t to) {
+// 把 [from, to) 这段已确认的活动跨度归入 segmentStartEpoch 所在的开始日并按本地小时累加。
+// 增量即便从次日 00:00 后继续延伸，仍必须归入开始日第 23 小时桶，保证活动与跨度同一天。
+void addActivitySpanToDaily(uint32_t segmentStartEpoch, uint32_t from, uint32_t to) {
   if (from >= to) return;
-  // 整段归入**开始日**：23:59 进入卫生间、00:01 再次触发，整段算前一天。
-  // 按日切分会让日汇总的跨度与入厕样本落在不同日期，两个数字互相打架。
-  const uint32_t dayStart = localDayStartOfEpoch(from);
-  DailyRecord* day = ensureDailyTrusted(dayKeyForEpoch(from));
+  const uint32_t dayStart = localDayStartOfEpoch(segmentStartEpoch);
+  DailyRecord* day = ensureDailyTrusted(dayKeyForEpoch(segmentStartEpoch));
   if (!day) return;
   const uint64_t dayEnd = static_cast<uint64_t>(dayStart) + kSecondsPerDay;
-  const uint32_t sliceEnd =
-      to < dayEnd ? to : static_cast<uint32_t>(dayEnd);
-  StatisticsActivitySegment slice{};
-  slice.first = from;
-  slice.last = sliceEnd;
-  slice.active = true;
-  statisticsActivityAccumulateDay(slice, dayStart, day->activitySpanBuckets, 24);
-  // 跨午夜的部分并入当日最后一小时，保证桶和与总跨度一致。
   const uint32_t total = to - from;
-  const uint32_t inDay = sliceEnd > from ? sliceEnd - from : 0;
+  uint32_t inDay = 0;
+  if (from < dayEnd) {
+    const uint32_t sliceEnd =
+        to < dayEnd ? to : static_cast<uint32_t>(dayEnd);
+    StatisticsActivitySegment slice{};
+    slice.first = from;
+    slice.last = sliceEnd;
+    slice.active = true;
+    bool bucketOverflow = false;
+    statisticsActivityAccumulateDay(slice, dayStart, day->activitySpanBuckets, 24,
+                                    &bucketOverflow);
+    inDay = sliceEnd > from ? sliceEnd - from : 0;
+    if (bucketOverflow) {
+      day->overflowFlags |= kMetricActivitySpanBuckets;
+      day->metricCoverage &= static_cast<uint8_t>(~kMetricActivitySpanBuckets);
+    }
+  }
+  bool spanBucketsSaturated = (day->overflowFlags & kMetricActivitySpanBuckets) != 0;
+  // 跨午夜的部分并入当日最后一小时，保证桶和与总跨度一致，且严格执行 uint16_t 饱和检测。
   if (inDay < total) {
-    day->activitySpanBuckets[23] =
-        static_cast<uint32_t>(day->activitySpanBuckets[23]) + (total - inDay);
+    const uint64_t tail =
+        static_cast<uint64_t>(day->activitySpanBuckets[23]) + (total - inDay);
+    if (tail > UINT16_MAX) {
+      day->activitySpanBuckets[23] = static_cast<uint16_t>(UINT16_MAX);
+      spanBucketsSaturated = true;
+    } else {
+      day->activitySpanBuckets[23] = static_cast<uint16_t>(tail);
+    }
   }
   const bool promotable = !dayHasPreMigrationGap(day->dayKey);
+  if (spanBucketsSaturated) {
+    day->overflowFlags |= kMetricActivitySpanBuckets;
+    day->metricCoverage &= static_cast<uint8_t>(~kMetricActivitySpanBuckets);
+  } else if (promotable && !(day->overflowFlags & kMetricActivitySpanBuckets)) {
+    day->metricCoverage |= kMetricActivitySpanBuckets;
+  }
   const uint64_t sum = static_cast<uint64_t>(day->activitySpanSeconds) + total;
   if (sum > UINT32_MAX) {
     day->activitySpanSeconds = UINT32_MAX;
@@ -615,9 +661,14 @@ void addActivitySpanToDaily(uint32_t from, uint32_t to) {
     day->metricCoverage &= static_cast<uint8_t>(~kMetricActivitySpanSeconds);
   } else {
     day->activitySpanSeconds = static_cast<uint32_t>(sum);
-    if (promotable) day->metricCoverage |= kMetricActivitySpanSeconds;
+    if (promotable && !(day->overflowFlags & kMetricActivitySpanSeconds)) {
+      day->metricCoverage |= kMetricActivitySpanSeconds;
+    }
   }
-  if (promotable) day->metricCoverage |= kMetricActivitySpanBuckets;
+}
+
+inline void addActivitySpanToDaily(uint32_t from, uint32_t to) {
+  addActivitySpanToDaily(from, from, to);
 }
 
 // schema 5 的校验和：连续 CRC32 覆盖「header(checksum=0) + daily 块 + event 块」。
@@ -1067,19 +1118,28 @@ bool prepareEventSlot(uint8_t kind) {
   return true;
 }
 
-void addEvent(uint8_t kind, uint8_t state, uint32_t durationSeconds = 0) {
+EventRecord* findActiveActivityEvent() {
+  if (!activeActivityId || !eventCount) return nullptr;
+  for (size_t i = eventCount; i > 0; --i) {
+    if (events[i - 1].id == activeActivityId) return &events[i - 1];
+  }
+  return nullptr;
+}
+
+void addEvent(uint8_t kind, uint8_t state, uint32_t durationSeconds = 0,
+              const EventTimestamp* timestampOverride = nullptr) {
   // ID 作为分页游标必须单调且不可复用；耗尽时停止写入，等待显式重置数据批次。
   if (nextEventId == 0) {
     Serial.println("Statistics: event ID exhausted; refusing to reuse IDs");
     return;
   }
   if (!prepareEventSlot(kind)) return;
-  if (kind != kActivity) {
+  if (kind != kActivity && !ongoingActivityPresent) {
     activeActivityId = 0;
     activeActivityGapSeconds = 0;
     activeActivityStartedAtMs = 0;
   }
-  const EventTimestamp timestamp = eventTimestamp();
+  const EventTimestamp timestamp = timestampOverride ? *timestampOverride : eventTimestamp();
   const uint32_t eventId = nextEventId;
   nextEventId = eventId == UINT32_MAX ? 0 : eventId + 1;
   EventRecord& record = events[eventCount];
@@ -1562,7 +1622,27 @@ String buildRangeJson(uint32_t from, uint32_t to, int32_t tzOffsetSeconds,
 
 }  // namespace
 
-void statisticsStoreTick() { persistIfDirty(); }
+void statisticsStoreObserveClock() {
+  const uint32_t nowMs = millis();
+  const uint32_t epoch = currentEpoch();
+  if (epoch && clockMonitor.observe(
+                   epoch, nowMs, static_cast<int32_t>(timezoneOffsetMinutes) * 60,
+                   timezoneInitialized)) {
+    persistentFlags |= kHeaderFlagClockWentBackwards;
+    clockRollbackFlagPending = true;
+    lastObservedWallEpoch = epoch;
+    // 无后续事件时也必须立即落盘持久回拨标志，避免紧接着重启丢失异常状态。
+    if (ready) persist();
+    return;
+  }
+  clockMonitor.monotonicMs(nowMs);
+  if (epoch) lastObservedWallEpoch = epoch;
+}
+
+void statisticsStoreTick() {
+  statisticsStoreObserveClock();
+  persistIfDirty();
+}
 
 String statisticsStoreBuildRangeJson(uint32_t from, uint32_t to, int32_t tzOffsetSeconds,
                                      uint8_t* errorCode) {
@@ -1621,6 +1701,10 @@ void statisticsStoreBegin() {
   activeActivityStartedAtMs = 0;
   lastActivityAtMs = 0;
   hasClockSyncSource = false;
+  lastObservedWallEpoch = 0;
+  clockMonitor.reset();
+  clockRollbackFlagPending = false;
+  ongoingActivityPresent = false;
   timezoneInitialized = false;
   initializeDatasetIdentity();
   if (!mountStatisticsFilesystem()) {
@@ -1729,10 +1813,15 @@ void statisticsStoreBegin() {
 bool statisticsStoreClockSyncSafe() {
   if (!statisticsStoreHasClock()) return true;
   if (activeRun.id != 0 || pendingToiletStartEpoch != 0) return false;
+  if (ongoingActivityPresent) return false;
   if (activeActivityId != 0 && activeActivityGapSeconds != 0 &&
       uint32_t(millis() - lastActivityAtMs) <
           static_cast<uint32_t>(activeActivityGapSeconds) * 1000UL) return false;
   return true;
+}
+
+void statisticsStoreSetActivityOngoing(bool ongoing) {
+  ongoingActivityPresent = ongoing;
 }
 
 bool statisticsStoreSetClock(uint32_t unixSeconds, int16_t utcOffsetMinutes) {
@@ -1751,7 +1840,6 @@ bool statisticsStoreSetClockFromSource(uint32_t unixSeconds, int16_t utcOffsetMi
   const bool hadClock = statisticsStoreHasClock();
   const uint32_t nowMs = millis();
   const uint32_t oldEpoch = currentEpoch();
-  const bool clockWentBackwards = oldEpoch != 0 && unixSeconds < oldEpoch;
   if (source == StatisticsClockSource::kPhone && hasClockSyncSource &&
       lastClockSyncSource == StatisticsClockSource::kNas &&
       uint32_t(nowMs - lastClockSyncAtMs) < 60000UL && oldEpoch != 0) {
@@ -1787,20 +1875,30 @@ bool statisticsStoreSetClockFromSource(uint32_t unixSeconds, int16_t utcOffsetMi
   }
   timezoneInitialized = true;
   clockReady = true;
+  const bool clockWentBackwards = clockMonitor.observe(
+      unixSeconds, nowMs, static_cast<int32_t>(timezoneOffsetMinutes) * 60,
+      timezoneInitialized);
   if (clockWentBackwards) {
     persistentFlags |= kHeaderFlagClockWentBackwards;
-    Serial.printf("Statistics: UTC moved backwards by %lu seconds\n",
-                  static_cast<unsigned long>(oldEpoch - unixSeconds));
+    clockRollbackFlagPending = true;
+    Serial.printf("Statistics: UTC moved backwards vs monotonic baseline (old=%lu new=%lu)\n",
+                  static_cast<unsigned long>(oldEpoch),
+                  static_cast<unsigned long>(unixSeconds));
   }
+  lastObservedWallEpoch = unixSeconds;
   lastClockSyncAtMs = nowMs;
   lastClockSyncSource = source;
   hasClockSyncSource = true;
-  // 不把跨时间映射的活动触发合并为同一段。
-  activeActivityId = 0;
-  activeActivityGapSeconds = 0;
-  activeActivityStartedAtMs = 0;
+  // 已有有效时钟映射且切换时重置合并上下文；首次校时(!hadClock)若当前正处于持续活动中，
+  // 必须保留 activeActivityId 与单调起点，保证 FinishActivity 可以补完并归档本段跨度。
+  if (hadClock) {
+    activeActivityId = 0;
+    activeActivityGapSeconds = 0;
+    activeActivityStartedAtMs = 0;
+  }
 
-  // 回填本次开机以来发生的未校时事件，并把已结束排风的时长归入对应日期。
+  // 事件记录不含持久化 bootId；依靠重启加载已清空旧未校时事件的时间戳，
+  // 这里仅在内存边界内回填本次启动期间发生的未校时事件。
   const uint32_t uptimeNow = millis() / 1000UL;
   for (size_t i = 0; i < eventCount; ++i) {
     EventRecord& event = events[i];
@@ -1810,18 +1908,32 @@ bool statisticsStoreSetClockFromSource(uint32_t unixSeconds, int16_t utcOffsetMi
         ? uptimeNow - eventUptime
         : uptimeNow + kMillisWrapSeconds - eventUptime;
     if (elapsed >= unixSeconds || unixSeconds - elapsed < 1700000000UL) {
+      if (event.id == activeActivityId) {
+        activeActivityId = 0;
+        activeActivityGapSeconds = 0;
+        activeActivityStartedAtMs = 0;
+        lastActivityStartEpoch = 0;
+      }
       event.unixSeconds = 0;
       event.flags = 0;
       continue;
     }
     event.unixSeconds = unixSeconds - elapsed;
     event.flags = 0;
+    if (event.id == activeActivityId) {
+      lastActivityStartEpoch = event.unixSeconds;
+    }
     DailyRecord* day = ensureDaily(dayKeyForEpoch(event.unixSeconds));
     if (!day) continue;
     if (event.kind == kActivity) {
       const uint32_t amount = event.reserved ? event.reserved : 1;
       const uint32_t total = static_cast<uint32_t>(day->activityCount) + amount;
       day->activityCount = total > 0xFFFF ? 0xFFFF : static_cast<uint16_t>(total);
+      if (event.durationSeconds > 0 &&
+          static_cast<uint64_t>(event.unixSeconds) + event.durationSeconds <= UINT32_MAX) {
+        addActivitySpanToDaily(event.unixSeconds, event.unixSeconds,
+                               event.unixSeconds + event.durationSeconds);
+      }
     } else if (event.kind == kAutomatic && day->automaticCount < 0xFFFF) {
       ++day->automaticCount;
     }
@@ -1866,27 +1978,45 @@ const char* statisticsStoreDataEpoch() { return dataEpochHex; }
 const char* statisticsStoreBootId() { return bootIdHex; }
 
 void statisticsStoreRecordActivity(uint16_t mergeGapSeconds) {
+  statisticsStoreRecordActivityAt(mergeGapSeconds, millis());
+}
+
+void statisticsStoreRecordActivityAt(uint16_t mergeGapSeconds, uint32_t occurredAtMs) {
   if (!ready || mergeGapSeconds == 0) return;
-  const uint32_t nowMs = millis();
+  const uint32_t confirmMs = millis();
+  // 使用无符号回绕安全的差值，确保设备连续运行 ~49.7 天发生 millis() 32 位回绕时，
+  // 候选开始到确认之间的延迟与合并间隔不会被误置为 0。
+  const uint32_t confirmDelaySeconds = uint32_t(confirmMs - occurredAtMs) / 1000UL;
   const uint32_t previousActivityAtMs = lastActivityAtMs;
-  lastActivityAtMs = nowMs;
-  // 未校时时保留逐条 uptime 记录，校时后才能准确按日期回填，不能把跨午夜触发合并到首日。
+  lastActivityAtMs = confirmMs;
+  // 未校时时保留逐条 uptime 记录，校时后才能准确按日期回填，不能把跨午夜触发合并到首日；
+  // 但仍需以候选起点 occurredAtMs 作为单调计时起点并计入确认前已流逝时长，以免延迟确认少计跨度。
   if (!currentEpoch()) {
     activeActivityId = 0;
     activeActivityGapSeconds = 0;
     activeActivityStartedAtMs = 0;
-    addEvent(kActivity, kComplete);
+    const uint32_t previousTailId = eventCount ? events[eventCount - 1].id : 0;
+    const EventTimestamp timestamp = eventTimestampAt(occurredAtMs);
+    addEvent(kActivity, kComplete, confirmDelaySeconds, &timestamp);
+    if (eventCount && events[eventCount - 1].kind == kActivity &&
+        events[eventCount - 1].id != previousTailId) {
+      activeActivityId = events[eventCount - 1].id;
+      activeActivityGapSeconds = mergeGapSeconds;
+      activeActivityStartedAtMs = occurredAtMs;
+      lastActivitySpanSeconds = confirmDelaySeconds;
+      lastActivityStartEpoch = timestamp.seconds;
+    }
     return;
   }
-  const EventTimestamp timestamp = eventTimestamp();
-  if (activeActivityId && eventCount && events[eventCount - 1].id == activeActivityId) {
-    EventRecord& previous = events[eventCount - 1];
+  const EventTimestamp timestamp = eventTimestampAt(occurredAtMs);
+  if (EventRecord* previousPtr = findActiveActivityEvent()) {
+    EventRecord& previous = *previousPtr;
     const uint32_t previousDurationSeconds = previous.durationSeconds;
     const uint64_t previousEndEpoch =
         static_cast<uint64_t>(previous.unixSeconds) + previousDurationSeconds;
-    const uint32_t sinceLastTriggerMs = uint32_t(nowMs - previousActivityAtMs);
+    const uint32_t sinceLastTriggerMs = uint32_t(occurredAtMs - previousActivityAtMs);
     const uint32_t elapsedSeconds =
-        uint32_t(nowMs - activeActivityStartedAtMs) / 1000UL;
+        uint32_t(confirmMs - activeActivityStartedAtMs) / 1000UL;
     const uint64_t mappedTriggerEpoch =
         static_cast<uint64_t>(previous.unixSeconds) + elapsedSeconds;
     if (sinceLastTriggerMs <=
@@ -1908,9 +2038,10 @@ void statisticsStoreRecordActivity(uint16_t mergeGapSeconds) {
           persistentFlags |= kHeaderFlagClockWentBackwards;
         }
         lastActivitySpanSeconds = previous.durationSeconds;
-        // 只补 (上次末端, 本次触发) 的新增跨度，跨日跨小时切分。
+        // 只补 (上次末端, 本次确认) 的新增跨度，跨午夜增量仍归属段起点日。
         const uint32_t mappedEnd = static_cast<uint32_t>(mappedTriggerEpoch);
-        addActivitySpanToDaily(static_cast<uint32_t>(previousEndEpoch), mappedEnd);
+        addActivitySpanToDaily(previous.unixSeconds,
+                               static_cast<uint32_t>(previousEndEpoch), mappedEnd);
         addActivityTriggerToDaily(mappedEnd, false);
         prune();
         persistDeferred();
@@ -1930,6 +2061,7 @@ void statisticsStoreRecordActivity(uint16_t mergeGapSeconds) {
   record = {};
   record.id = eventId;
   record.unixSeconds = timestamp.seconds;
+  record.durationSeconds = confirmDelaySeconds;
   record.kind = kActivity;
   record.state = kComplete;
   record.endReason = static_cast<uint8_t>(StatisticsEndReason::COMPLETED);
@@ -1938,13 +2070,38 @@ void statisticsStoreRecordActivity(uint16_t mergeGapSeconds) {
   record.reserved = 1;
   activeActivityId = eventId;
   activeActivityGapSeconds = mergeGapSeconds;
-  activeActivityStartedAtMs = nowMs;
-  // 新段开始：上一段的跨度不再属于这次活动，并记录本次段的起点。
-  lastActivitySpanSeconds = 0;
+  activeActivityStartedAtMs = occurredAtMs;
+  // 新段开始：将候选起点到确认时刻之间的时长立刻计入跨度。
+  lastActivitySpanSeconds = confirmDelaySeconds;
   lastActivityStartEpoch = timestamp.seconds;
   addActivityTriggerToDaily(timestamp.seconds, true);
+  if (confirmDelaySeconds > 0 &&
+      static_cast<uint64_t>(timestamp.seconds) + confirmDelaySeconds <= UINT32_MAX) {
+    addActivitySpanToDaily(timestamp.seconds, timestamp.seconds,
+                           timestamp.seconds + confirmDelaySeconds);
+  }
   prune();
   persist();
+}
+
+void statisticsStoreFinishActivity(uint32_t endedAtMs) {
+  ongoingActivityPresent = false;
+  if (!ready) return;
+  EventRecord* eventPtr = findActiveActivityEvent();
+  if (!eventPtr) return;
+  EventRecord& event = *eventPtr;
+  const uint32_t elapsed = uint32_t(endedAtMs - activeActivityStartedAtMs) / 1000UL;
+  if (elapsed <= event.durationSeconds) return;
+  const uint64_t endEpoch = uint64_t(event.unixSeconds) + elapsed;
+  if (endEpoch > UINT32_MAX) return;
+  const uint32_t oldEnd = event.unixSeconds + event.durationSeconds;
+  event.durationSeconds = elapsed;
+  lastActivitySpanSeconds = elapsed;
+  if (!eventIsUnsynced(event)) {
+    addActivitySpanToDaily(event.unixSeconds, oldEnd, static_cast<uint32_t>(endEpoch));
+  }
+  lastActivityAtMs = endedAtMs;
+  persistDeferred();
 }
 
 void statisticsStoreRecordTimedPause(unsigned long durationMs) {
@@ -2001,10 +2158,19 @@ void statisticsStoreFanStopped(unsigned long durationMs, StatisticsEndReason rea
       DailyRecord* day = ensureDailyTrusted(dayKeyForEpoch(attributionEpoch));
       if (day) {
         const uint64_t total = static_cast<uint64_t>(day->toiletDurationSeconds) + effective;
-        day->toiletDurationSeconds = total > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(total);
-        if (day->toiletSampleCount < UINT16_MAX) {
+        bool toiletOverflowed = false;
+        if (total > UINT32_MAX) {
+          day->toiletDurationSeconds = UINT32_MAX;
+          toiletOverflowed = true;
+        } else {
+          day->toiletDurationSeconds = static_cast<uint32_t>(total);
+        }
+        if (day->toiletSampleCount < UINT16_MAX && !toiletOverflowed) {
           ++day->toiletSampleCount;
-          if (!dayHasPreMigrationGap(day->dayKey)) day->metricCoverage |= kMetricToilet;
+          if (!dayHasPreMigrationGap(day->dayKey) &&
+              !(day->overflowFlags & kMetricToilet)) {
+            day->metricCoverage |= kMetricToilet;
+          }
         } else {
           day->overflowFlags |= kMetricToilet;
           day->metricCoverage &= static_cast<uint8_t>(~kMetricToilet);

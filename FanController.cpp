@@ -11,10 +11,24 @@ AutoPhase autoPhase = AutoPhase::ARMED;
 TimingProfile activeProfile = TimingProfile::PRODUCTION;
 bool fanOn = false;
 bool presenceDetected = false;
-bool previousPresenceDetected = false;
+bool qualifiedPresenceDetected = false;
+bool pirCandidateLevel = false;
+unsigned long pirCandidateSinceMs = 0;
+bool bootInitialHighPending = false;
+unsigned long bootInitialHighSinceMs = 0;
+bool activityCandidateActive = false;
+unsigned long activityCandidateStartedMs = 0;
+unsigned long activityHighStartedMs = 0;
+unsigned long activityCandidateMinDurationMs = 10000UL;
+uint8_t activityCandidateMinTriggers = 2;
+uint8_t activityCandidateTriggers = 0;
+constexpr unsigned long kPirDebounceMs = 100UL;
+constexpr unsigned long kActivityTriggerWindowMs = 30000UL;
 unsigned long lastPirPollMs = 0;
 unsigned long phaseStartedMs = 0;
 unsigned long phaseDurationMs = 0;
+unsigned long clearCandidatePausedAtMs = 0;
+bool clearCandidatePaused = false;
 unsigned long fanStartedMs = 0;
 unsigned long overrideStartedMs = 0;
 unsigned long overrideDurationMs = 0;
@@ -41,6 +55,59 @@ void setFan(bool turnOn, unsigned long nowMs,
   Serial.printf("[%lu ms] Fan: %s\n", nowMs, fanOn ? "ON" : "OFF");
 }
 
+void resetActivityCandidate() {
+  activityCandidateActive = false;
+  activityCandidateStartedMs = 0;
+  activityHighStartedMs = 0;
+  activityCandidateTriggers = 0;
+}
+
+void enterOccupied(unsigned long nowMs, const char* reason);
+
+void qualifyActivity(unsigned long nowMs, const char* reason) {
+  if (qualifiedPresenceDetected) return;
+  const uint8_t triggerCount = activityCandidateTriggers;
+  const uint32_t occurredAtMs = activityCandidateActive
+      ? activityCandidateStartedMs
+      : nowMs;
+  const unsigned long highDurationMs = presenceDetected
+      ? nowMs - activityHighStartedMs
+      : 0;
+  qualifiedPresenceDetected = true;
+  resetActivityCandidate();
+
+  const TimingSettings settings = settingsStoreGet(activeProfile);
+  statisticsStoreSetActivityOngoing(true);
+  statisticsStoreRecordActivityAt(
+      static_cast<uint16_t>(settings.autoExhaustMs / 1000UL), occurredAtMs);
+  Serial.printf("[%lu ms] Activity confirmed by %s; high=%lu ms triggers=%u\n",
+                nowMs, reason, highDurationMs, triggerCount);
+
+  // 启动冷静期内可以确认活动，但不推进自动风机状态。
+  if (controlMode == ControlMode::AUTO && autoPhase == AutoPhase::STARTUP_COOLDOWN) return;
+  if (controlMode == ControlMode::TIMED_ON) {
+    controlMode = ControlMode::AUTO;
+    overrideDurationMs = 0;
+    enterOccupied(nowMs, "confirmed activity interrupted manual exhaust");
+  } else if (controlMode == ControlMode::AUTO) {
+    enterOccupied(nowMs, "confirmed activity");
+  } else if (controlMode == ControlMode::TIMED_OFF) {
+    autoPhase = AutoPhase::OCCUPIED;
+    phaseStartedMs = nowMs;
+  }
+  // FORCE_TEST 期间仍记录确认活动，但不改变测试状态。
+}
+
+void beginActivityCandidate(unsigned long nowMs) {
+  const TimingSettings settings = settingsStoreGet(activeProfile);
+  activityCandidateActive = true;
+  activityCandidateStartedMs = nowMs;
+  activityHighStartedMs = nowMs;
+  activityCandidateMinDurationMs = settings.activityMinDurationMs;
+  activityCandidateMinTriggers = settings.activityMinTriggers;
+  activityCandidateTriggers = 0;
+}
+
 void enterOccupied(unsigned long nowMs, const char* reason) {
   autoPhase = AutoPhase::OCCUPIED;
   phaseStartedMs = nowMs;
@@ -54,6 +121,7 @@ void enterClearConfirm(unsigned long nowMs, unsigned long leaveConfirmMs) {
   autoPhase = AutoPhase::CLEAR_CONFIRM;
   phaseStartedMs = nowMs;
   phaseDurationMs = leaveConfirmMs;
+  clearCandidatePaused = false;
   setFan(false, nowMs);
   Serial.printf("[%lu ms] PIR clear; leave confirmation started for %lu ms\n", nowMs,
                 leaveConfirmMs);
@@ -62,7 +130,7 @@ void enterClearConfirm(unsigned long nowMs, unsigned long leaveConfirmMs) {
 void returnToAutoAfterExhaust(unsigned long nowMs) {
   overrideDurationMs = 0;
   controlMode = ControlMode::AUTO;
-  if (presenceDetected) {
+  if (qualifiedPresenceDetected) {
     autoPhase = AutoPhase::OCCUPIED;
     phaseStartedMs = nowMs;
   } else {
@@ -76,7 +144,7 @@ void returnToAutoAfterExhaust(unsigned long nowMs) {
 void returnToAutoAfterPause(unsigned long nowMs) {
   overrideDurationMs = 0;
   controlMode = ControlMode::AUTO;
-  if (presenceDetected) {
+  if (qualifiedPresenceDetected) {
     autoPhase = AutoPhase::OCCUPIED;
     phaseStartedMs = nowMs;
   } else {
@@ -89,7 +157,7 @@ void returnToAutoAfterPause(unsigned long nowMs) {
 // 强制操作优先于启动保护；结束冷静期并建立合理的自动感应起点。
 void skipStartupCooldown(unsigned long nowMs) {
   if (autoPhase != AutoPhase::STARTUP_COOLDOWN) return;
-  autoPhase = presenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
+  autoPhase = qualifiedPresenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
   phaseStartedMs = nowMs;
   phaseDurationMs = 0;
 }
@@ -97,37 +165,66 @@ void skipStartupCooldown(unsigned long nowMs) {
 void updatePresence(unsigned long nowMs) {
   if (nowMs - lastPirPollMs < AppConfig::kPirPollIntervalMs) return;
   lastPirPollMs = nowMs;
-  presenceDetected = digitalRead(AppConfig::kPirPin) == HIGH;
-  if (presenceDetected == previousPresenceDetected) return;
-
-  previousPresenceDetected = presenceDetected;
-  Serial.printf("[%lu ms] PIR: %s\n", nowMs, presenceDetected ? "HIGH" : "LOW");
-  if (presenceDetected) {
-    const TimingSettings settings = settingsStoreGet(activeProfile);
-    const uint32_t gapSeconds = settings.autoExhaustMs / 1000UL;
-    statisticsStoreRecordActivity(static_cast<uint16_t>(gapSeconds));
+  const bool sampledLevel = digitalRead(AppConfig::kPirPin) == HIGH;
+  if (sampledLevel != presenceDetected) {
+    if (!sampledLevel) bootInitialHighPending = false;
+    if (sampledLevel != pirCandidateLevel) {
+      pirCandidateLevel = sampledLevel;
+      pirCandidateSinceMs = nowMs;
+    } else if (nowMs - pirCandidateSinceMs >= kPirDebounceMs) {
+      presenceDetected = sampledLevel;
+      Serial.printf("[%lu ms] PIR: %s (debounced)\n", nowMs,
+                    presenceDetected ? "HIGH" : "LOW");
+      if (presenceDetected) {
+        if (!qualifiedPresenceDetected) {
+          if (!activityCandidateActive ||
+              nowMs - activityCandidateStartedMs >= kActivityTriggerWindowMs) {
+            beginActivityCandidate(nowMs);
+          } else {
+            activityHighStartedMs = nowMs;
+          }
+          if (activityCandidateTriggers < UINT8_MAX) ++activityCandidateTriggers;
+          if (activityCandidateTriggers >= activityCandidateMinTriggers) {
+            qualifyActivity(nowMs, "trigger count");
+          }
+        }
+      } else if (qualifiedPresenceDetected) {
+        statisticsStoreFinishActivity(nowMs);
+        qualifiedPresenceDetected = false;
+        resetActivityCandidate();
+        if (controlMode == ControlMode::AUTO && autoPhase == AutoPhase::OCCUPIED) {
+          const TimingSettings settings = settingsStoreGet(activeProfile);
+          enterClearConfirm(nowMs, settings.leaveConfirmMs);
+        }
+      }
+    }
+  } else {
+    pirCandidateLevel = sampledLevel;
+    pirCandidateSinceMs = nowMs;
+    // 上电初始即 HIGH 时没有上升沿，须持续稳定达到消抖阈值后才计入首次有效触发。
+    if (bootInitialHighPending && presenceDetected && sampledLevel &&
+        nowMs - bootInitialHighSinceMs >= kPirDebounceMs) {
+      bootInitialHighPending = false;
+      if (!qualifiedPresenceDetected) {
+        if (!activityCandidateActive) beginActivityCandidate(nowMs);
+        if (activityCandidateTriggers < UINT8_MAX) ++activityCandidateTriggers;
+        if (activityCandidateTriggers >= activityCandidateMinTriggers) {
+          qualifyActivity(nowMs, "initial PIR HIGH stabilized");
+        }
+      }
+    }
   }
 
-  // 启动冷静期只记录 PIR 当前电平，不推进自动排风状态。
-  if (controlMode == ControlMode::AUTO && autoPhase == AutoPhase::STARTUP_COOLDOWN) return;
-
-  if (presenceDetected) {
-    if (controlMode == ControlMode::TIMED_ON) {
-      // 普通临时排风遵守 PIR 优先；取消本轮手动排风并转入自动等待。
-      controlMode = ControlMode::AUTO;
-      overrideDurationMs = 0;
-      enterOccupied(nowMs, "manual exhaust interrupted by PIR");
-    } else if (controlMode == ControlMode::AUTO) {
-      enterOccupied(nowMs, "PIR HIGH");
-    } else if (controlMode == ControlMode::TIMED_OFF) {
-      // 暂停期间记录活动；到期后仍需等 PIR 变 LOW 并通过确认时间。
-      autoPhase = AutoPhase::OCCUPIED;
-      phaseStartedMs = nowMs;
+  if (!qualifiedPresenceDetected && activityCandidateActive) {
+    if (activityCandidateTriggers >= activityCandidateMinTriggers) {
+      qualifyActivity(nowMs, "trigger count");
+    } else if (presenceDetected &&
+        nowMs - activityHighStartedMs >= activityCandidateMinDurationMs) {
+      qualifyActivity(nowMs, "continuous PIR HIGH");
+    } else if (!presenceDetected &&
+               nowMs - activityCandidateStartedMs >= kActivityTriggerWindowMs) {
+      resetActivityCandidate();
     }
-    // FORCE_TEST 明确用于继电器/风机检查，期间忽略 PIR。
-  } else if (controlMode == ControlMode::AUTO && autoPhase == AutoPhase::OCCUPIED) {
-    const TimingSettings settings = settingsStoreGet(activeProfile);
-    enterClearConfirm(nowMs, settings.leaveConfirmMs);
   }
 }
 
@@ -135,20 +232,34 @@ void updateAutomatic(unsigned long nowMs) {
   const TimingSettings settings = settingsStoreGet(activeProfile);
 
   switch (autoPhase) {
+    case AutoPhase::STARTUP_COOLDOWN:
+      break;
+
     case AutoPhase::ARMED:
       setFan(false, nowMs);
       break;
 
     case AutoPhase::OCCUPIED:
       setFan(false, nowMs);
-      if (!presenceDetected) enterClearConfirm(nowMs, settings.leaveConfirmMs);
+      if (!qualifiedPresenceDetected) enterClearConfirm(nowMs, settings.leaveConfirmMs);
       break;
 
     case AutoPhase::CLEAR_CONFIRM:
       setFan(false, nowMs);
-      if (presenceDetected) {
-        enterOccupied(nowMs, "PIR HIGH during leave confirmation");
-      } else if (nowMs - phaseStartedMs >= phaseDurationMs) {
+      if (qualifiedPresenceDetected) {
+        enterOccupied(nowMs, "confirmed activity during leave confirmation");
+      } else if (activityCandidateActive) {
+        // 候选活动未判定前暂停倒计时，保留已经经过的时间。
+        if (!clearCandidatePaused) {
+          clearCandidatePaused = true;
+          clearCandidatePausedAtMs = nowMs;
+        }
+      } else {
+        if (clearCandidatePaused) {
+          phaseStartedMs += nowMs - clearCandidatePausedAtMs;
+          clearCandidatePaused = false;
+        }
+        if (nowMs - phaseStartedMs < phaseDurationMs) break;
         autoPhase = AutoPhase::EXHAUSTING;
         phaseStartedMs = nowMs;
         phaseDurationMs = settings.autoExhaustMs;
@@ -159,8 +270,8 @@ void updateAutomatic(unsigned long nowMs) {
       break;
 
     case AutoPhase::EXHAUSTING:
-      if (presenceDetected) {
-        enterOccupied(nowMs, "PIR HIGH during automatic exhaust");
+      if (qualifiedPresenceDetected) {
+        enterOccupied(nowMs, "confirmed activity during automatic exhaust");
       } else if (nowMs - phaseStartedMs >= phaseDurationMs) {
         setFan(false, nowMs);
         autoPhase = AutoPhase::ARMED;
@@ -187,7 +298,16 @@ void fanControllerBegin() {
   fanOn = false;
   lastPirPollMs = millis() - AppConfig::kPirPollIntervalMs;
   presenceDetected = digitalRead(AppConfig::kPirPin) == HIGH;
-  previousPresenceDetected = presenceDetected;
+  pirCandidateLevel = presenceDetected;
+  pirCandidateSinceMs = millis();
+  bootInitialHighPending = presenceDetected;
+  bootInitialHighSinceMs = millis();
+  qualifiedPresenceDetected = false;
+  statisticsStoreSetActivityOngoing(false);
+  resetActivityCandidate();
+  if (presenceDetected) {
+    beginActivityCandidate(millis());
+  }
   phaseStartedMs = millis();
   phaseDurationMs = settingsStoreGet(activeProfile).startupCooldownMs;
   overrideStartedMs = 0;
@@ -204,7 +324,7 @@ void fanControllerUpdate(unsigned long nowMs) {
   if (autoPhase == AutoPhase::STARTUP_COOLDOWN) {
     setFan(false, nowMs);
     if (nowMs - phaseStartedMs >= phaseDurationMs) {
-      autoPhase = presenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
+      autoPhase = qualifiedPresenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
       phaseStartedMs = nowMs;
       phaseDurationMs = 0;
       Serial.println("Startup cooldown complete; automatic sensing enabled");
@@ -261,11 +381,12 @@ FanControllerStatus fanControllerGetStatus(unsigned long nowMs) {
 void fanControllerSetProfile(TimingProfile profile) {
   if (activeProfile == profile) return;
   activeProfile = profile;
+  resetActivityCandidate();
   if (autoPhase == AutoPhase::STARTUP_COOLDOWN) {
     phaseStartedMs = millis();
     phaseDurationMs = settingsStoreGet(activeProfile).startupCooldownMs;
   } else if (controlMode == ControlMode::AUTO) {
-    autoPhase = presenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
+    autoPhase = qualifiedPresenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
     phaseStartedMs = millis();
     phaseDurationMs = 0;
     setFan(false, phaseStartedMs);
@@ -274,13 +395,11 @@ void fanControllerSetProfile(TimingProfile profile) {
 }
 
 bool fanControllerStartTimedExhaust(unsigned long durationMs, unsigned long nowMs) {
-  // 新操作前即时采样一次，避免使用上次轮询的旧 PIR 状态。
-  presenceDetected = digitalRead(AppConfig::kPirPin) == HIGH;
-  previousPresenceDetected = presenceDetected;
-  if (presenceDetected) {
+  // 未达活动确认门槛的 PIR 脉冲不阻止手动排风。
+  if (qualifiedPresenceDetected) {
     controlMode = ControlMode::AUTO;
     overrideDurationMs = 0;
-    enterOccupied(nowMs, "manual exhaust refused while PIR HIGH");
+    enterOccupied(nowMs, "manual exhaust refused during confirmed activity");
     return false;
   }
   controlMode = ControlMode::TIMED_ON;
@@ -322,7 +441,7 @@ void fanControllerSetAuto(unsigned long nowMs, FanControlSource source) {
     Serial.println("Control mode: automatic sensing (startup cooldown continues)");
     return;
   }
-  autoPhase = presenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
+  autoPhase = qualifiedPresenceDetected ? AutoPhase::OCCUPIED : AutoPhase::ARMED;
   phaseStartedMs = nowMs;
   phaseDurationMs = 0;
   Serial.println("Control mode: automatic sensing");

@@ -22,14 +22,60 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <mbedtls/md.h>
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+#include <esp_sntp.h>
+#include <time.h>
+#endif
 
 namespace {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+// 只信任 Let's Encrypt 的 ISRG Root X1，避免加载整套系统 CA bundle。
+// ESP32-C3 的堆较紧；全量 bundle 在 TLS 握手中触发 MBEDTLS_ERR_X509_ALLOC_FAILED。
+// 服务端应提供完整中间证书链，证书续期仍可继续使用同一根证书。
+constexpr char kRemoteBrokerRootCa[] = R"pem(-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+)pem";
+#endif
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+constexpr char kNamespace[] = "mv-rmt-mqtt";
+#else
 constexpr char kNamespace[] = "mv-mqtt";
+#endif
 constexpr char kConfigKey[] = "broker";
 // 新 Broker 先写入候选键，验证命令订阅成功后才替换 broker。
 constexpr char kCandidateConfigKey[] = "brk-cand";
 constexpr uint32_t kConfigMagic = 0x4D564D31;
-constexpr uint32_t kConfigTrialTimeoutMs = 12000;
+constexpr uint32_t kConfigTrialTimeoutMs =
+    MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE ? 90000 : 12000;
 // state 负载约 563 字节，command/ack 也远小于 1 KB；收到更大消息按越界丢弃。
 // 单条消息上限。state 随字段增加已到 1015 B，加上 topic 与封装开销约 1076 B，
 // 原来的 1024 会把状态发布整条丢弃（串口 "state message exceeds 1024 bytes"），
@@ -41,8 +87,14 @@ constexpr size_t kMaxMessage = 1536;
 // 改动此值时务必同步同级 MimiVent-gateway/server.mjs 的 query-reply 两处上限
 // （payload.length 与 reply.data 的字节检查）。gateway 侧超限会静默丢弃
 // 整片且不回 ack，设备将无限重发直到 30 秒超时，表现为统计查询永久转圈。
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+// TLS 与统计响应同时占用内部堆。缩小单片，让 outbox 还能容纳状态与回执。
+constexpr size_t kQueryChunkBytes = 768;
+constexpr size_t kQueryEncodedDataBudget = 896;
+#else
 constexpr size_t kQueryChunkBytes = 1280;
 constexpr size_t kQueryEncodedDataBudget = kMaxMessage - 192;
+#endif
 constexpr uint32_t kQueryChunkPacingMs = 20;
 constexpr size_t kMaxQueryResponseBytes = 8192;
 constexpr size_t kMaxQueryChunks = 72;
@@ -91,13 +143,26 @@ bool fallbackConfigured = false;
 bool configTrial = false;
 uint32_t configTrialStartedAt = 0;
 std::atomic<bool> configTrialConnected{false};
+// 候选配置只接受旧客户端已销毁之后建立的新连接回执。
+std::atomic<bool> configTrialEligible{false};
+WifiMqttAuthGate mqttAuthGate{};
 const char* configState = "unconfigured";
 std::atomic<bool> connected{false};
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+std::atomic<bool> reconnectRequested{false};
+uint32_t reconnectDelayMs = 1000;
+uint32_t nextClientStartAt = 0;
+bool sntpStartRequested = false;
+bool remoteTimeSynchronized = false;
+#endif
 bool restartRequested = false;
 uint32_t lastPublishAt = 0;
 uint32_t lastStateCheckAt = 0;
 std::atomic<bool> stateSnapshotRequested{true};
 WifiStateRevision stateRevision;
+WifiStatePublishGate statePublishGate;
+SemaphoreHandle_t statePublishMutex = nullptr;
+String pendingStatePayload;
 Preferences preferences;
 esp_mqtt_client_handle_t client = nullptr;
 char brokerUri[96]{};
@@ -208,6 +273,48 @@ bool validPrivateHost(const char* host) {
       (a == 192 && b == 168);
 }
 
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+bool validRemoteHost(const char* host) {
+  if (!host || !*host || strlen(host) > 63 || strchr(host, ':') || strchr(host, '/')) return false;
+  bool numericAddress = true;
+  for (const char* p = host; *p; ++p) {
+    if (!(isdigit(static_cast<unsigned char>(*p)) || *p == '.')) numericAddress = false;
+  }
+  if (numericAddress) return false;
+  // Remote 固定使用域名和内置根 CA；拒绝 IP、单标签主机和本地域名，
+  // 避免因证书主机名无法验证而退化成跳过校验。
+  bool hasDot = false;
+  size_t labelLength = 0;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(host); *p; ++p) {
+    if (*p == '.') {
+      if (labelLength == 0 || labelLength > 63 || p[-1] == '-') return false;
+      hasDot = true;
+      labelLength = 0;
+      continue;
+    }
+    if (!(isalnum(*p) || *p == '-')) return false;
+    if (labelLength == 0 && *p == '-') return false;
+    ++labelLength;
+  }
+  if (!hasDot || labelLength == 0 || labelLength > 63 || host[strlen(host) - 1] == '-') return false;
+  return strcmp(host, "localhost") != 0 && strstr(host, ".local") == nullptr;
+}
+
+bool remoteClockReady() {
+  if (!sntpStartRequested) {
+    configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+    sntpStartRequested = true;
+    Serial.println("[mqtt-tls] waiting for network time before verified TLS");
+  }
+  if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED &&
+      time(nullptr) >= 1700000000) {
+    remoteTimeSynchronized = true;
+    statisticsStoreObserveClock();
+  }
+  return remoteTimeSynchronized;
+}
+#endif
+
 bool validText(const char* value, size_t minLength, size_t maxLength) {
   const size_t length = strnlen(value, maxLength + 1);
   if (length < minLength || length > maxLength) return false;
@@ -223,6 +330,8 @@ bool stageConfig(const BrokerConfig& source) {
   value.magic = kConfigMagic;
   value.checksum = configChecksum(value);
   if (!writeConfigKey(kCandidateConfigKey, value)) return false;
+  configTrialEligible.store(false);
+  configTrialConnected.store(false);
   if (!configTrial) {
     fallbackConfig = config;
     fallbackConfigured = configured;
@@ -231,8 +340,13 @@ bool stageConfig(const BrokerConfig& source) {
   configured = true;
   configTrial = true;
   configTrialStartedAt = millis();
-  configTrialConnected.store(false);
+  mqttAuthGate.onBrokerConfigured(configTrialStartedAt);
   configState = "trial";
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  reconnectRequested.store(false, std::memory_order_release);
+  reconnectDelayMs = 1000;
+  nextClientStartAt = 0;
+#endif
   restartRequested = true;
   return true;
 }
@@ -245,6 +359,7 @@ bool promoteStagedConfig() {
   fallbackConfig = config;
   fallbackConfigured = true;
   configTrial = false;
+  configTrialEligible.store(false);
   configState = "active";
   return true;
 }
@@ -256,6 +371,7 @@ void rollbackStagedConfig() {
   configured = fallbackConfigured;
   configTrial = false;
   configTrialConnected.store(false);
+  configTrialEligible.store(false);
   configState = "rolled_back";
   restartRequested = true;
   Serial.printf("[mqtt] broker config trial failed; restored previous=%d\n",
@@ -351,6 +467,20 @@ bool publishQueryChunk(const char* queryId, uint16_t status, uint16_t index,
   cJSON_AddNumberToObject(root, "statusCode", status);
   cJSON_AddNumberToObject(root, "chunkIndex", index);
   cJSON_AddNumberToObject(root, "chunkCount", count);
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  cJSON* dataField = cJSON_CreateStringReference(data.c_str());
+  if (!dataField || !cJSON_AddItemToObject(root, "data", dataField)) {
+    cJSON_Delete(dataField);
+    cJSON_Delete(root);
+    ++enqueueFailures;
+    return false;
+  }
+  char raw[kQueryEncodedDataBudget + 192];
+  const bool serialized = cJSON_PrintPreallocated(root, raw, sizeof(raw), false);
+  cJSON_Delete(root);
+  if (!serialized) { ++enqueueFailures; return false; }
+  return publishText(queryReplyTopic, raw, 1, false);
+#else
   cJSON_AddStringToObject(root, "data", data.c_str());
   char* raw = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
@@ -361,6 +491,7 @@ bool publishQueryChunk(const char* queryId, uint16_t status, uint16_t index,
   if (bytes > kMaxMessage) ++queueRejected;
   cJSON_free(raw);
   return queued;
+#endif
 }
 
 bool publishStandaloneQueryReply(const char* queryId, uint16_t status,
@@ -891,7 +1022,6 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
   } else if(eventId==MQTT_EVENT_SUBSCRIBED&&event->msg_id==commandSubscription) {
     if(event->data_len!=1||!event->data||static_cast<uint8_t>(event->data[0])!=1)return;
     commandSubscribed=true;
-    if (configTrial) configTrialConnected.store(true);
     if(!commandReady){commandReady=true;publishText(availabilityTopic,"online",1,true);}
     stateSnapshotRequested.store(true);
   } else if(eventId==MQTT_EVENT_SUBSCRIBED&&event->msg_id==querySubscription) {
@@ -908,12 +1038,21 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
   } else if (eventId == MQTT_EVENT_DISCONNECTED) {
     if (connected) Serial.println("[mqtt] DISCONNECTED");
     connected = false;
+    configTrialConnected.store(false);
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+    reconnectRequested.store(true, std::memory_order_release);
+#endif
     commandReady=false;
     queryReady=false;
     timeReplySubscribed=false;
     if (timeSyncMutex && xSemaphoreTake(timeSyncMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       timeRequestInFlight=false;
       xSemaphoreGive(timeSyncMutex);
+    }
+    if (statePublishMutex && xSemaphoreTake(statePublishMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      statePublishGate.recordSuccess();
+      pendingStatePayload = String();
+      xSemaphoreGive(statePublishMutex);
     }
     if (queryReplyMutex && xSemaphoreTake(queryReplyMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       resetPendingQueryReply();
@@ -925,6 +1064,19 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
                     static_cast<int>(event->error_handle->error_type),
                     event->error_handle->esp_transport_sock_errno,
                     event->error_handle->connect_return_code);
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      // 只在“握手真的失败”时打印：正常断开（对端关闭）也会走 ERROR 事件，
+      // 那时 esp=0x8008 会误导成故障。connect_return_code!=0 才是连接失败。
+      const bool handshakeFailed = event->error_handle->connect_return_code != 0 ||
+          event->error_handle->esp_tls_last_esp_err != 0;
+      constexpr uint32_t heapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+      if (handshakeFailed) Serial.printf("[mqtt-tls] esp=0x%x stack=%d verify=0x%x free=%u largest=%u\n",
+                    static_cast<unsigned>(event->error_handle->esp_tls_last_esp_err),
+                    event->error_handle->esp_tls_stack_err,
+                    static_cast<unsigned>(event->error_handle->esp_tls_cert_verify_flags),
+                    static_cast<unsigned>(heap_caps_get_free_size(heapCaps)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(heapCaps)));
+#endif
     } else {
       Serial.println("[mqtt] ERROR (no handle)");
     }
@@ -963,6 +1115,11 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
       incomingLength = incomingExpected = 0;
     }
   }
+  // 候选 Broker 必须同时具备控制、查询和时间同步订阅，才能替换旧配置。
+  if (eventId == MQTT_EVENT_SUBSCRIBED && configTrialEligible.load() &&
+      commandSubscribed && querySubscribed && queryAckSubscribed && timeReplySubscribed) {
+    configTrialConnected.store(true);
+  }
 }
 
 void destroyClient() {
@@ -980,6 +1137,11 @@ void destroyClient() {
     timeRequestInFlight=false;
     xSemaphoreGive(timeSyncMutex);
   }
+  if (statePublishMutex && xSemaphoreTake(statePublishMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    statePublishGate.recordSuccess();
+    pendingStatePayload = String();
+    xSemaphoreGive(statePublishMutex);
+  }
   esp_mqtt_client_stop(client);
   esp_mqtt_client_destroy(client);
   client = nullptr;
@@ -987,12 +1149,21 @@ void destroyClient() {
 
 bool startClient() {
   if (!configured || WiFi.status() != WL_CONNECTED || !wifiDeviceIdentityReady() ||
-      !wifiBindingReady()) return false;
+      !mqttAuthGate.canConnect(wifiBindingReady(), wifiBindingHasServiceAuth(),
+                               configTrial, millis())) {
+    return false;
+  }
   // P2：MQTT 主题、clientId 与 state.service 统一使用硬件派生 deviceId。
   // 旧 wifiDeviceId() 由 NVS 证书派生，擦除配置后会改变，导致 Gateway 关联断裂。
   const char* device = wifiBindingDeviceId();
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  if (!remoteClockReady()) return false;
+  snprintf(brokerUri, sizeof(brokerUri), "mqtts://%s:%u", config.host,
+           static_cast<unsigned>(config.port));
+#else
   snprintf(brokerUri, sizeof(brokerUri), "mqtt://%s:%u", config.host,
            static_cast<unsigned>(config.port));
+#endif
   snprintf(clientId, sizeof(clientId), "mimivent-%s", device);
   snprintf(commandTopic, sizeof(commandTopic), "mimivent/v1/%s/command", device);
   snprintf(queryTopic, sizeof(queryTopic), "mimivent/v1/%s/query", device);
@@ -1005,6 +1176,9 @@ bool startClient() {
   snprintf(timeReplyTopic, sizeof(timeReplyTopic), "mimivent/v1/%s/time-reply", device);
   esp_mqtt_client_config_t mqtt{};
   mqtt.broker.address.uri = brokerUri;
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  mqtt.broker.verification.certificate = kRemoteBrokerRootCa;
+#endif
   mqtt.credentials.username = config.username;
   mqtt.credentials.authentication.password = config.password;
   mqtt.credentials.client_id = clientId;
@@ -1014,7 +1188,15 @@ bool startClient() {
   mqtt.session.last_will.msg_len = 7;
   mqtt.session.last_will.qos = 1;
   mqtt.session.last_will.retain = 1;
+  // 重连退避由主循环在掉线事件后做指数调度，客户端内部不再进行固定频率重拨。
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  mqtt.network.disable_auto_reconnect = true;
+  // 当前 ESP-MQTT 的停止操作可能等待重连轮询结束，保持 SDK 等待短，
+  // 实际重拨间隔由主循环的指数退避决定。
+  mqtt.network.reconnect_timeout_ms = 2000;
+#else
   mqtt.network.reconnect_timeout_ms = 5000;
+#endif
   mqtt.outbox.limit = kOutboxLimitBytes;
   // 显式收窄收发缓冲：设备堆只剩约 12 KB 连续块，而 TLS 握手要 16–18 KB，
   // 默认各 1024 字节的缓冲会把 WiFi 直连推到握手失败。
@@ -1042,12 +1224,32 @@ void wifiMqttBegin() {
   }
   if (!queryReplyMutex) queryReplyMutex = xSemaphoreCreateMutex();
   if (!timeSyncMutex) timeSyncMutex = xSemaphoreCreateMutex();
+  if (!statePublishMutex) statePublishMutex = xSemaphoreCreateMutex();
   configured = readConfig();
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  // 远程固件可能覆盖从 NAS 固件保留下来的 NVS。不能把 NAS 私网地址和明文端口
+  // 当成远程 TLS Broker 去握手；先保留旧记录用于回退，但按未配置状态等待扫码。
+  if (configured && !validRemoteHost(config.host)) {
+    fallbackConfig = config;
+    fallbackConfigured = false;
+    configured = false;
+    configState = "unconfigured";
+    Serial.println("[mqtt] ignored incompatible stored NAS broker in remote firmware; awaiting remote setup");
+  }
+#endif
 }
 
 void wifiMqttSuspendForOta() {
   // OTA 控制消息在 bluetoothManagerUpdate 主循环处理；与 wifiMqttUpdate
   // 同一执行上下文调用，避免并发销毁 ESP-MQTT 客户端。
+  if (client) destroyClient();
+}
+
+void wifiMqttOnServiceCleared() {
+  mqttAuthGate.onServiceCleared();
+  configTrial = false;
+  configTrialEligible.store(false);
+  configTrialConnected.store(false);
   if (client) destroyClient();
 }
 
@@ -1061,28 +1263,82 @@ void wifiMqttUpdate() {
       rollbackStagedConfig();
     }
   }
-  if (otaManagerIsActive() || WiFi.status() != WL_CONNECTED || !wifiBindingReady()) {
+  const uint32_t gateNowMs = millis();
+  const bool authPermitted = mqttAuthGate.canConnect(
+      wifiBindingReady(), wifiBindingHasServiceAuth(), configTrial, gateNowMs);
+  if (otaManagerIsActive() || WiFi.status() != WL_CONNECTED || !authPermitted) {
     // 这几个条件原本完全静默，串口看不出 MQTT 到底卡在哪一环。
     static uint32_t lastIdleLogMs = 0;
     const uint32_t nowMs = millis();
     if (uint32_t(nowMs - lastIdleLogMs) >= 5000) {
       lastIdleLogMs = nowMs;
-      Serial.printf("[mqtt] idle ota=%d wifi=%d binding=%d configured=%d\n",
+      Serial.printf("[mqtt] idle ota=%d wifi=%d binding=%d auth=%d configured=%d\n",
                     otaManagerIsActive() ? 1 : 0,
                     WiFi.status() == WL_CONNECTED ? 1 : 0,
-                    wifiBindingReady() ? 1 : 0, configured ? 1 : 0);
+                    wifiBindingReady() ? 1 : 0, authPermitted ? 1 : 0,
+                    configured ? 1 : 0);
     }
-    if (client && (otaManagerIsActive() || WiFi.status() != WL_CONNECTED)) destroyClient();
+    if (client && (otaManagerIsActive() || WiFi.status() != WL_CONNECTED ||
+                   !authPermitted)) destroyClient();
+    if (WiFi.status() != WL_CONNECTED) {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      nextClientStartAt = 0;
+      // 退避也必须归零：否则 Wi-Fi 恢复后仍要等上一次涨到的 32–60 秒。
+      reconnectDelayMs = 1000;
+      sntpStartRequested = false;
+      remoteTimeSynchronized = false;
+#endif
+    }
     return;
   }
   if (restartRequested) {
     restartRequested = false;
     destroyClient();
+    configTrialEligible.store(configTrial);
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+    reconnectRequested.store(false, std::memory_order_release);
+    reconnectDelayMs = 1000;
+    nextClientStartAt = 0;
+#endif
   }
-  if (!client && configured) {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  if (connected) {
+    reconnectRequested.store(false, std::memory_order_release);
+    reconnectDelayMs = 1000;
+    nextClientStartAt = 0;
+  }
+  if (reconnectRequested.exchange(false, std::memory_order_acq_rel) && client) {
+    destroyClient();
+    nextClientStartAt = millis() + reconnectDelayMs;
+    Serial.printf("[mqtt] reconnect backoff=%lu ms\n", static_cast<unsigned long>(reconnectDelayMs));
+    reconnectDelayMs = reconnectDelayMs >= 30000 ? 60000 : reconnectDelayMs * 2;
+  }
+#endif
+  if (!client && configured &&
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      (nextClientStartAt == 0 || static_cast<int32_t>(millis() - nextClientStartAt) >= 0)) {
+#else
+      true) {
+#endif
     const bool started = startClient();
     Serial.printf("[mqtt] start attempt -> %d (%s:%u)\n", started ? 1 : 0,
                   config.host, static_cast<unsigned>(config.port));
+    if (started) {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      nextClientStartAt = 0;
+#endif
+    } else {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      // 时钟未就绪（SNTP 未完成）不是连接失败：保持 1 秒短退避，
+      // 否则等待 SNTP 的这几秒会把退避推到 32–60 秒，恢复时间被成倍放大。
+      const bool clockNotReady = !remoteClockReady();
+      if (clockNotReady) reconnectDelayMs = 1000;
+      nextClientStartAt = millis() + reconnectDelayMs;
+      Serial.printf("[mqtt] start retry backoff=%lu ms clock=%d\n",
+                    static_cast<unsigned long>(reconnectDelayMs), clockNotReady ? 0 : 1);
+      if (!clockNotReady) reconnectDelayMs = reconnectDelayMs >= 30000 ? 60000 : reconnectDelayMs * 2;
+#endif
+    }
   } else if (!client && !configured) {
     static uint32_t lastUnconfiguredLogMs = 0;
     const uint32_t nowMs = millis();
@@ -1096,15 +1352,24 @@ void wifiMqttUpdate() {
   updateQueryReply();
   if (!commandReady) return;
   const uint32_t now = millis();
+  if (!statePublishMutex) statePublishMutex = xSemaphoreCreateMutex();
+  if (!statePublishMutex || xSemaphoreTake(statePublishMutex, 0) != pdTRUE) return;
   const bool snapshotRequested = stateSnapshotRequested.exchange(false);
   const bool heartbeatDue = uint32_t(now - lastPublishAt) >= kPublishIntervalMs;
-  if (!snapshotRequested && !heartbeatDue &&
-      uint32_t(now - lastStateCheckAt) < kStateChangeCheckMs) return;
+  if (!statePublishGate.shouldEvaluate(now, snapshotRequested, heartbeatDue,
+                                       kStateChangeCheckMs, 1000UL,
+                                       lastStateCheckAt)) {
+    // 处于入队失败 1 秒冷却期时保留主动快照请求，避免被静默吞掉。
+    if (snapshotRequested) stateSnapshotRequested.store(true);
+    xSemaphoreGive(statePublishMutex);
+    return;
+  }
   lastStateCheckAt = now;
   ControlApiRequest request;request.method = "GET";request.path = "/api/status";
   const auto status = controlApiDispatch(request);
   if(status.statusCode!=200) {
     if (snapshotRequested) stateSnapshotRequested.store(true);
+    xSemaphoreGive(statePublishMutex);
     return;
   }
   cJSON* root=cJSON_ParseWithLength(status.body.c_str(),status.body.length());
@@ -1112,12 +1377,29 @@ void wifiMqttUpdate() {
   if(!root||!cJSON_IsObject(root)||!calculateStateFingerprint(root, &fingerprint)){
     if(root)cJSON_Delete(root);
     ++enqueueFailures;
+    statePublishGate.recordRetryFailure(now, statePublishGate.hasPendingPayload());
     Serial.println("[mqtt] state fingerprint failed");
+    xSemaphoreGive(statePublishMutex);
     return;
   }
   const bool changed = stateRevision.observe(fingerprint);
-  if (!snapshotRequested && !heartbeatDue && !changed) {
+  // 入队失败冷却到期后，只要业务状态未变化就重发完全相同的缓存字节（含原 seq/uptime），
+  // 不因 heartbeatDue 或 snapshotRequested 重新构造信封并推进序号。
+  if (statePublishGate.canReuseCachedPayload(changed)) {
     cJSON_Delete(root);
+    if (publishText(stateTopic, pendingStatePayload.c_str(), 1, true)) {
+      statePublishGate.recordSuccess();
+      pendingStatePayload = String();
+      lastPublishAt = now;
+    } else {
+      statePublishGate.recordRetryFailure(now, true);
+    }
+    xSemaphoreGive(statePublishMutex);
+    return;
+  }
+  if (!snapshotRequested && !heartbeatDue && !changed && !statePublishGate.cooldownActive()) {
+    cJSON_Delete(root);
+    xSemaphoreGive(statePublishMutex);
     return;
   }
 
@@ -1125,10 +1407,17 @@ void wifiMqttUpdate() {
   if (!wifiBindingAddAuthTokens(root)) {
     cJSON_Delete(root);
     ++enqueueFailures;
+    statePublishGate.recordRetryFailure(now, false);
+    pendingStatePayload = String();
     Serial.println("[mqtt] state auth snapshot failed");
-    lastPublishAt = now;
+    xSemaphoreGive(statePublishMutex);
     return;
   }
+  // 业务状态变化时 observe() 已递增 sequence_；若状态指纹未变（如心跳新采样），
+  // 通过 advanceEnvelope() 递增序号，避免同一 bootId + seq 出现不同序列化载荷。
+  const uint32_t envelopeSeq = changed
+      ? (stateRevision.markEnvelopeStarted(), stateRevision.sequence())
+      : stateRevision.advanceEnvelope();
   cJSON* envelope = cJSON_CreateObject();
   const char* deviceId = wifiBindingDeviceId();
   const char* bootId = statisticsStoreBootId();
@@ -1137,38 +1426,55 @@ void wifiMqttUpdate() {
       cJSON_AddNumberToObject(envelope, "schemaVersion", 1) &&
       cJSON_AddStringToObject(envelope, "deviceId", deviceId) &&
       cJSON_AddStringToObject(envelope, "bootId", bootId) &&
-      cJSON_AddNumberToObject(envelope, "seq", stateRevision.sequence()) &&
+      cJSON_AddNumberToObject(envelope, "seq", envelopeSeq) &&
       cJSON_AddNumberToObject(envelope, "sampledUptimeMs", static_cast<double>(sampledUptimeMs));
   if (!metadataReady) {
     if (envelope) cJSON_Delete(envelope);
     cJSON_Delete(root);
     ++enqueueFailures;
+    statePublishGate.recordRetryFailure(now, false);
+    pendingStatePayload = String();
     Serial.println("[mqtt] state envelope allocation failed");
-    lastPublishAt = now;
+    xSemaphoreGive(statePublishMutex);
     return;
   }
   if (!cJSON_AddItemToObject(envelope, "state", root)) {
     cJSON_Delete(envelope);
     cJSON_Delete(root);
     ++enqueueFailures;
+    statePublishGate.recordRetryFailure(now, false);
+    pendingStatePayload = String();
     Serial.println("[mqtt] state envelope allocation failed");
-    lastPublishAt = now;
+    xSemaphoreGive(statePublishMutex);
     return;
   }
   char* payload=cJSON_PrintUnformatted(envelope);
   // root 已移入 envelope；后续统一由 envelope 释放整棵 JSON 树。
   cJSON_Delete(envelope);
-  lastPublishAt = now;
   if(payload){
     const size_t payloadLength = strlen(payload);
     if (payloadLength <= kMaxMessage) {
-      publishText(stateTopic,payload,1,true);
+      pendingStatePayload = payload;
+      if (publishText(stateTopic, pendingStatePayload.c_str(), 1, true)) {
+        statePublishGate.recordSuccess();
+        pendingStatePayload = String();
+        lastPublishAt = now;
+      } else {
+        statePublishGate.recordRetryFailure(now, true);
+      }
     } else {
+      statePublishGate.recordRetryFailure(now, false);
+      pendingStatePayload = String();
       ++enqueueFailures;
       Serial.printf("[mqtt] state message exceeds %u bytes\n", static_cast<unsigned>(kMaxMessage));
     }
     cJSON_free(payload);
-  }else ++enqueueFailures;
+  }else {
+    statePublishGate.recordRetryFailure(now, false);
+    pendingStatePayload = String();
+    ++enqueueFailures;
+  }
+  xSemaphoreGive(statePublishMutex);
 }
 
 bool wifiMqttConfigured() { return configured; }
@@ -1182,6 +1488,10 @@ String wifiMqttHandleRequest(cJSON* root, const char* owner) {
     if (!result) return errorJson("OUT_OF_MEMORY");
     cJSON_AddBoolToObject(result, "configured", configured);
     cJSON_AddBoolToObject(result, "connected", commandReady);
+    cJSON_AddBoolToObject(result, "serviceAuthRequired",
+                          configured && !wifiBindingHasServiceAuth() &&
+                              !mqttAuthGate.preAuthActive());
+    cJSON_AddStringToObject(result, "transport", MIMIVENT_TRANSPORT_NAME);
     cJSON_AddStringToObject(result, "configurationState", configState);
     cJSON_AddNumberToObject(result,"outboxBytes",client?esp_mqtt_client_get_outbox_size(client):0);
     cJSON_AddNumberToObject(result,"queueRejected",queueRejected.load());
@@ -1202,7 +1512,9 @@ String wifiMqttHandleRequest(cJSON* root, const char* owner) {
     const bool ok = activeOk && candidateOk;
     preferences.end();
     if (!ok) return errorJson("STORAGE_UNAVAILABLE");
+    mqttAuthGate.onServiceCleared();
     configured = false;configTrial = false;fallbackConfigured = false;
+    configTrialEligible.store(false);configTrialConnected.store(false);
     config = {};fallbackConfig = {};configState = "unconfigured";restartRequested = true;
     return "{\"configured\":false}";
   }
@@ -1214,7 +1526,12 @@ String wifiMqttHandleRequest(cJSON* root, const char* owner) {
   if (!requiredString(payload, "host", &host) ||
       !requiredString(payload, "username", &username) ||
       !requiredString(payload, "password", &password) || !cJSON_IsNumber(port) ||
-      port->valueint < 1 || port->valueint > 65535 || !validPrivateHost(host) ||
+      port->valueint < 1 || port->valueint > 65535 ||
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+      !validRemoteHost(host) ||
+#else
+      !validPrivateHost(host) ||
+#endif
       !validText(username, 1, 32) || !validText(password, 8, 64)) {
     return errorJson("INVALID_BROKER_CONFIG");
   }

@@ -3,8 +3,8 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 target="${1:-nas}"
 case "$target" in
-  ble|nas) ;;
-  *) echo 'P1 只打包 ble/nas；Remote 脚手架不可发布或进行 OTA。' >&2; exit 2 ;;
+  ble|nas|remote) ;;
+  *) echo '目标必须是 ble、nas 或 remote。' >&2; exit 2 ;;
 esac
 build_dir="$repo_dir/build/firmware-$target"
 image="$build_dir/MimiVent.ino.bin"
@@ -25,6 +25,6 @@ data['packageFile']=package.name
 data['packageSha256']=hashlib.sha256(package.read_bytes()).hexdigest()
 data['packageBytes']=package.stat().st_size
 manifest.write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n')
-print('P1 开发包：',package)
+print('签名 OTA 包：',package)
 print('SHA256：',data['packageSha256'])
 PY

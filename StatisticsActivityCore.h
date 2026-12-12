@@ -68,11 +68,13 @@ inline bool statisticsActivityAccumulateDay(const StatisticsActivitySegment& seg
 }
 
 // schema 8 起逐小时桶为 uint16_t。单小时最多 3600 秒，正常数据不会超限；
-// 异常计时超限时饱和到 UINT16_MAX，避免回绕成小值。
+// 异常计时超限时饱和到 UINT16_MAX，避免回绕成小值，并通过 saturated 回传溢出状态。
 inline bool statisticsActivityAccumulateDay(const StatisticsActivitySegment& segment,
                                             uint32_t dayStart,
                                             uint16_t* buckets,
-                                            unsigned bucketCount) {
+                                            unsigned bucketCount,
+                                            bool* saturated = nullptr) {
+  if (saturated) *saturated = false;
   if (!buckets || bucketCount != 24 || !segment.first || segment.last < segment.first)
     return false;
   const uint64_t dayBegin = dayStart;
@@ -83,8 +85,95 @@ inline bool statisticsActivityAccumulateDay(const StatisticsActivitySegment& seg
     const uint64_t to = segment.last < end ? segment.last : end;
     if (to <= from) continue;
     const uint64_t updated = static_cast<uint64_t>(buckets[hour]) + to - from;
-    buckets[hour] = updated > UINT16_MAX ? static_cast<uint16_t>(UINT16_MAX)
-                                         : static_cast<uint16_t>(updated);
+    if (updated > UINT16_MAX) {
+      buckets[hour] = static_cast<uint16_t>(UINT16_MAX);
+      if (saturated) *saturated = true;
+    } else {
+      buckets[hour] = static_cast<uint16_t>(updated);
+    }
   }
   return true;
 }
+
+// 利用单调时间补偿检测墙上时钟回拨：即使两次事件间隔长达数小时，
+// 也能识破 SNTP 或校时导致的数分钟回拨（允许正常晶体误差内的小幅偏置）。
+class StatisticsClockMonitor {
+ public:
+  static constexpr uint32_t kRollbackToleranceSeconds = 5;
+  static constexpr uint64_t kMidnightJitterMs = 50ULL;
+
+  void reset() {
+    hasWallBaseline_ = false;
+    lastWallEpoch_ = 0;
+    anchorWallMs_ = 0;
+    anchorMonoMs_ = 0;
+    hasMonotonic_ = false;
+    lastRawMillis_ = 0;
+    monotonicHighOffset_ = 0;
+  }
+
+  uint64_t monotonicMs(uint32_t rawMs) {
+    if (hasMonotonic_ && rawMs < lastRawMillis_) {
+      monotonicHighOffset_ += 0x100000000ULL;
+    }
+    lastRawMillis_ = rawMs;
+    hasMonotonic_ = true;
+    return monotonicHighOffset_ + rawMs;
+  }
+
+  static int64_t localDayIndex(uint64_t epochSec, int32_t tzOffsetSeconds) {
+    const int64_t local = static_cast<int64_t>(epochSec) + tzOffsetSeconds;
+    return local >= 0 ? (local / 86400LL) : ((local - 86399LL) / 86400LL);
+  }
+
+  bool observe(uint32_t unixEpoch, uint32_t sampleRawMs,
+               int32_t tzOffsetSeconds = 0, bool tzValid = false) {
+    const uint64_t nowMonoMs = monotonicMs(sampleRawMs);
+    if (unixEpoch == 0) return false;
+    const uint64_t observedMinMs = static_cast<uint64_t>(unixEpoch) * 1000ULL;
+    const uint64_t observedMaxMs = observedMinMs + 999ULL;
+    if (!hasWallBaseline_) {
+      hasWallBaseline_ = true;
+      lastWallEpoch_ = unixEpoch;
+      anchorWallMs_ = observedMinMs;
+      anchorMonoMs_ = nowMonoMs;
+      return false;
+    }
+
+    const uint64_t elapsedSinceAnchorMs = nowMonoMs - anchorMonoMs_;
+    const uint64_t projectedLowerMs = anchorWallMs_ + elapsedSinceAnchorMs;
+    const uint64_t crystalSlackMs = kMidnightJitterMs + elapsedSinceAnchorMs / 10000ULL;
+
+    // 锚定毫秒投影可消除高频采样整秒截断归零的问题；只要跨过本地午夜且壁钟滞后超过抖动容差即检出回拨。
+    const bool crossedMidnightBackwards =
+        tzValid &&
+        observedMaxMs + crystalSlackMs < projectedLowerMs &&
+        localDayIndex(unixEpoch, tzOffsetSeconds) <
+            localDayIndex(projectedLowerMs / 1000ULL, tzOffsetSeconds);
+    const bool rolledBack =
+        unixEpoch < lastWallEpoch_ ||
+        observedMaxMs + static_cast<uint64_t>(kRollbackToleranceSeconds) * 1000ULL <
+            projectedLowerMs ||
+        crossedMidnightBackwards;
+
+    lastWallEpoch_ = unixEpoch;
+    if (rolledBack) {
+      anchorWallMs_ = observedMinMs;
+      anchorMonoMs_ = nowMonoMs;
+    } else if (observedMinMs > projectedLowerMs) {
+      // 仅在壁钟进入更高整秒下界时收紧锚点；高频轮询绝不会把未满 1 秒的单调增量清零。
+      anchorWallMs_ = observedMinMs;
+      anchorMonoMs_ = nowMonoMs;
+    }
+    return rolledBack;
+  }
+
+ private:
+  bool hasWallBaseline_ = false;
+  uint32_t lastWallEpoch_ = 0;
+  uint64_t anchorWallMs_ = 0;
+  uint64_t anchorMonoMs_ = 0;
+  bool hasMonotonic_ = false;
+  uint32_t lastRawMillis_ = 0;
+  uint64_t monotonicHighOffset_ = 0;
+};

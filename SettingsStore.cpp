@@ -7,7 +7,7 @@
 namespace {
 
 constexpr char kPreferencesNamespace[] = "MimiVent";
-constexpr uint32_t kSettingsSchemaVersion = 2;
+constexpr uint32_t kSettingsSchemaVersion = 3;
 constexpr unsigned long kAllowedTimesMs[] = {
     0UL,       5000UL,     10000UL,     20000UL,     30000UL,
     60000UL,   120000UL,   180000UL,    300000UL,    600000UL,
@@ -19,6 +19,8 @@ constexpr TimingSettings kProductionDefaults = {
     120000UL,  // 自动排风：2 分钟
     60000UL,   // 临时排风：1 分钟
     300000UL,  // 临时暂停：5 分钟
+    10000UL,   // 有效活动持续时间：10 秒
+    2,         // 30 秒内至少 2 次触发
 };
 
 constexpr TimingSettings kDevDefaults = {
@@ -27,6 +29,8 @@ constexpr TimingSettings kDevDefaults = {
     10000UL,   // 自动排风：10 秒
     10000UL,   // 临时排风：10 秒
     10000UL,   // 临时暂停：10 秒
+    10000UL,   // 有效活动持续时间：10 秒
+    2,         // 30 秒内至少 2 次触发
 };
 
 TimingSettings productionSettings = kProductionDefaults;
@@ -55,6 +59,10 @@ void loadOneProfile(Preferences& preferences, TimingProfile profile, const char*
   current.manualExhaustMs = preferences.getULong(key, defaults.manualExhaustMs);
   snprintf(key, sizeof(key), "%s_pause", prefix);
   current.pauseMs = preferences.getULong(key, defaults.pauseMs);
+  snprintf(key, sizeof(key), "%s_act_ms", prefix);
+  current.activityMinDurationMs = preferences.getULong(key, defaults.activityMinDurationMs);
+  snprintf(key, sizeof(key), "%s_act_n", prefix);
+  current.activityMinTriggers = preferences.getUChar(key, defaults.activityMinTriggers);
 
   // 即使 NVS 中有旧版/损坏数据，也只接受公共选项范围内的值。
   if (!settingsStoreIsAllowedTime(current.startupCooldownMs, false)) {
@@ -72,6 +80,12 @@ void loadOneProfile(Preferences& preferences, TimingProfile profile, const char*
   if (!settingsStoreIsAllowedTime(current.pauseMs, false)) {
     current.pauseMs = defaults.pauseMs;
   }
+  if (!settingsStoreIsAllowedActivityDuration(current.activityMinDurationMs)) {
+    current.activityMinDurationMs = defaults.activityMinDurationMs;
+  }
+  if (!settingsStoreIsAllowedActivityTriggerCount(current.activityMinTriggers)) {
+    current.activityMinTriggers = defaults.activityMinTriggers;
+  }
 }
 
 bool putIfChanged(Preferences& preferences, const char* key, unsigned long value) {
@@ -79,24 +93,24 @@ bool putIfChanged(Preferences& preferences, const char* key, unsigned long value
   return preferences.putULong(key, value) == sizeof(uint32_t);
 }
 
-// 迁移旧版内置冷静期默认值，保留其他自定义时长。
+// 迁移旧版内置冷静期默认值，并为旧配置补齐活动确认默认值。
 void migrateStartupCooldownDefaults(Preferences& preferences) {
   const uint32_t schemaVersion = preferences.getUInt("schema", 0);
   if (schemaVersion >= kSettingsSchemaVersion) return;
 
   bool migrated = true;
-  if (preferences.getULong("prod_start", 0xFFFFFFFFUL) == 60000UL) {
+  if (schemaVersion < 2 && preferences.getULong("prod_start", 0xFFFFFFFFUL) == 60000UL) {
     migrated = putIfChanged(preferences, "prod_start",
                             kProductionDefaults.startupCooldownMs) &&
                migrated;
   }
-  if (preferences.getULong("dev_start", 0xFFFFFFFFUL) == 10000UL) {
+  if (schemaVersion < 2 && preferences.getULong("dev_start", 0xFFFFFFFFUL) == 10000UL) {
     migrated = putIfChanged(preferences, "dev_start",
                             kDevDefaults.startupCooldownMs) &&
                migrated;
   }
   if (migrated && preferences.putUInt("schema", kSettingsSchemaVersion) == sizeof(uint32_t)) {
-    Serial.println("Settings: migrated built-in startup cooldown defaults");
+    Serial.println("Settings: migrated timing settings schema");
   } else {
     Serial.println("Settings: startup cooldown migration will retry next boot");
   }
@@ -123,7 +137,9 @@ bool settingsStoreSave(TimingProfile profile, const TimingSettings& settings) {
       !settingsStoreIsAllowedTime(settings.leaveConfirmMs, true) ||
       !settingsStoreIsAllowedTime(settings.autoExhaustMs, false) ||
       !settingsStoreIsAllowedTime(settings.manualExhaustMs, false) ||
-      !settingsStoreIsAllowedTime(settings.pauseMs, false)) {
+      !settingsStoreIsAllowedTime(settings.pauseMs, false) ||
+      !settingsStoreIsAllowedActivityDuration(settings.activityMinDurationMs) ||
+      !settingsStoreIsAllowedActivityTriggerCount(settings.activityMinTriggers)) {
     return false;
   }
 
@@ -143,6 +159,12 @@ bool settingsStoreSave(TimingProfile profile, const TimingSettings& settings) {
   saved = putIfChanged(preferences, key, settings.manualExhaustMs) && saved;
   snprintf(key, sizeof(key), "%s_pause", prefix);
   saved = putIfChanged(preferences, key, settings.pauseMs) && saved;
+  snprintf(key, sizeof(key), "%s_act_ms", prefix);
+  saved = putIfChanged(preferences, key, settings.activityMinDurationMs) && saved;
+  snprintf(key, sizeof(key), "%s_act_n", prefix);
+  if (preferences.getUChar(key, 0xFF) != settings.activityMinTriggers) {
+    saved = preferences.putUChar(key, settings.activityMinTriggers) == sizeof(uint8_t) && saved;
+  }
   preferences.end();
 
   if (saved) mutableSettings(profile) = settings;
@@ -158,6 +180,15 @@ bool settingsStoreIsAllowedTime(unsigned long valueMs, bool allowZero) {
     if (option == valueMs) return allowZero || valueMs != 0;
   }
   return false;
+}
+
+bool settingsStoreIsAllowedActivityDuration(unsigned long valueMs) {
+  return valueMs == 5000UL || valueMs == 10000UL || valueMs == 30000UL ||
+         valueMs == 60000UL;
+}
+
+bool settingsStoreIsAllowedActivityTriggerCount(uint8_t value) {
+  return value == 1 || value == 2 || value == 3 || value == 5 || value == 10;
 }
 
 const char* settingsStoreProfileName(TimingProfile profile) {

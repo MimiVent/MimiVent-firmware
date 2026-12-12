@@ -93,7 +93,9 @@ ControlApiResponse statusResponse(TimingProfile viewProfile) {
            "{\"fan\":%s,\"pir\":%s,\"mode\":\"%s\",\"phase\":\"%s\","
            "\"activeProfile\":\"%s\",\"viewProfile\":\"%s\",\"fanRunMs\":%lu,"
            "\"remainingMs\":%lu,\"durationMs\":%lu,\"phaseDurationMs\":%lu,\"startupCooldownMs\":%lu,\"leaveConfirmMs\":%lu,"
-           "\"autoExhaustMs\":%lu,\"manualExhaustMs\":%lu,\"pauseMs\":%lu,\"firmware\":\"%s\",\"minimumAppVersion\":\"%s\",\"statisticsSchema\":%u,"
+           "\"autoExhaustMs\":%lu,\"manualExhaustMs\":%lu,\"pauseMs\":%lu,"
+           "\"activityMinDurationMs\":%lu,\"activityMinTriggers\":%u,"
+           "\"firmware\":\"%s\",\"minimumAppVersion\":\"%s\",\"statisticsSchema\":%u,"
            "\"storageSchema\":%u,\"minReadableStorageSchema\":%u,\"statsRangeApiVersion\":2,"
            "\"tzOffsetSeconds\":%ld,"
            "\"transportTarget\":\"" MIMIVENT_TRANSPORT_NAME "\",\"transportReady\":" MIMIVENT_TRANSPORT_READY_JSON ","
@@ -103,7 +105,8 @@ ControlApiResponse statusResponse(TimingProfile viewProfile) {
            settingsStoreProfileName(status.activeProfile), settingsStoreProfileName(viewProfile),
            status.fanRunMs, status.remainingMs, status.overrideDurationMs, status.phaseDurationMs,
            active.startupCooldownMs, active.leaveConfirmMs, active.autoExhaustMs,
-           active.manualExhaustMs, active.pauseMs, FIRMWARE_VERSION, FIRMWARE_MINIMUM_APP_VERSION,
+           active.manualExhaustMs, active.pauseMs, active.activityMinDurationMs,
+           static_cast<unsigned>(active.activityMinTriggers), FIRMWARE_VERSION, FIRMWARE_MINIMUM_APP_VERSION,
            statisticsSchemaCompatVersion(), statisticsStoreSchemaVersion(),
            statisticsStoreMinReadableSchemaVersion(),
            static_cast<long>(statisticsStoreTimezoneOffsetSeconds()),
@@ -113,12 +116,15 @@ ControlApiResponse statusResponse(TimingProfile viewProfile) {
 
 ControlApiResponse settingsResponse(TimingProfile profile) {
   const TimingSettings settings = settingsStoreGet(profile);
-  char payload[180];
+  char payload[256];
   snprintf(payload, sizeof(payload),
            "{\"profile\":\"%s\",\"startupCooldownMs\":%lu,\"leaveConfirmMs\":%lu,\"autoExhaustMs\":%lu,"
-           "\"manualExhaustMs\":%lu,\"pauseMs\":%lu}",
+           "\"manualExhaustMs\":%lu,\"pauseMs\":%lu,\"activityMinDurationMs\":%lu,"
+           "\"activityMinTriggers\":%u}",
            settingsStoreProfileName(profile), settings.startupCooldownMs, settings.leaveConfirmMs,
-           settings.autoExhaustMs, settings.manualExhaustMs, settings.pauseMs);
+           settings.autoExhaustMs, settings.manualExhaustMs, settings.pauseMs,
+           settings.activityMinDurationMs,
+           static_cast<unsigned>(settings.activityMinTriggers));
   return response(200, "application/json; charset=utf-8", payload);
 }
 
@@ -362,5 +368,17 @@ bool controlApiParseTimeValue(const String& value, bool allowZero, unsigned long
 
   if (!settingsStoreIsAllowedTime(result, allowZero)) return false;
   *parsedValue = result;
+  return true;
+}
+
+bool controlApiParseActivityTriggerCount(const String& value, uint8_t* parsedValue) {
+  if (parsedValue == nullptr || value.length() == 0) return false;
+  char* end = nullptr;
+  const unsigned long parsed = strtoul(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0' || parsed > UINT8_MAX ||
+      !settingsStoreIsAllowedActivityTriggerCount(static_cast<uint8_t>(parsed))) {
+    return false;
+  }
+  *parsedValue = static_cast<uint8_t>(parsed);
   return true;
 }

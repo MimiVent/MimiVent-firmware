@@ -9,6 +9,7 @@ struct WifiAuthorization { bool valid, pending; char tokenId[33]; char serviceId
 void wifiBindingBegin();
 void wifiBindingUpdate();
 bool wifiBindingReady();
+bool wifiBindingHasServiceAuth();
 const char* wifiBindingState();
 // 硬件派生设备标识（32 hex）：擦除配置、升级、重启后保持稳定。
 const char* wifiBindingDeviceId();

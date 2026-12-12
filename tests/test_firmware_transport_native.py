@@ -39,13 +39,12 @@ class FirmwareTransportTest(unittest.TestCase):
             ['-DMIMIVENT_TRANSPORT_TARGET=0', '-DMIMIVENT_ENABLE_WIFI=1'],
             ['-DMIMIVENT_TRANSPORT_TARGET=1', '-DMIMIVENT_WIFI_READ_CONTROL=0'],
             ['-DMIMIVENT_WIFI_READ_CONTROL=1'],
-            ['-DMIMIVENT_TRANSPORT_TARGET=2'],
-            ['-DMIMIVENT_TRANSPORT_TARGET=2', '-DMIMIVENT_REMOTE_SCAFFOLD=1', '-DMIMIVENT_WIFI_READ_CONTROL=1'],
+            ['-DMIMIVENT_TRANSPORT_TARGET=2', '-DMIMIVENT_WIFI_READ_CONTROL=0'],
         ]:
             r = self.compile(flags)
             self.assertNotEqual(r.returncode, 0, flags)
 
-    def test_remote_scaffold_cannot_accidentally_enable_plaintext_mqtt(self):
-        r = self.compile(['-DMIMIVENT_TRANSPORT_TARGET=2', '-DMIMIVENT_REMOTE_SCAFFOLD=1'],
-                         'static_assert(MIMIVENT_ENABLE_WIFI && !MIMIVENT_WIFI_READ_CONTROL);')
+    def test_remote_target_enables_shared_mqtt_business_path(self):
+        r = self.compile(['-DMIMIVENT_TRANSPORT_TARGET=2'],
+                         'static_assert(MIMIVENT_ENABLE_WIFI && MIMIVENT_WIFI_READ_CONTROL && MIMIVENT_TRANSPORT_READY_JSON[0] == \'t\');')
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -17,14 +17,15 @@
 
 ## 完整固件
 
-正式发布时分别构建 BLE 与 NAS 固件。Remote TLS 尚未实现，不打包 Remote scaffold：
+分别构建 BLE、NAS 与 Remote 固件。Remote 已通过基本真机控制、统计和 OTA 测试；发布前仍须完成当前版本的异常恢复验收：
 
 ```sh
 bash scripts/build_firmware.sh ble
 bash scripts/build_firmware.sh nas
+bash scripts/build_firmware.sh remote
 ```
 
-这会分别生成 `build/firmware-ble/MimiVent.ino.bin` 和 `build/firmware-nas/MimiVent.ino.bin`。两者共用正式分区布局，但控制传输目标不同；不能互相替代。旧的 `off`、`on`、`read4k` 命令仅为兼容开发流程，不应用作多目标正式发布命令。
+这会在 `build/firmware-ble`、`build/firmware-nas` 和 `build/firmware-remote` 中分别生成 `MimiVent.ino.bin`。三者共用正式分区布局，但控制传输目标不同；不能互相替代。旧的 `off`、`on`、`read4k` 命令仅为兼容开发流程，不应用作多目标正式发布命令。
 
 再把 `.bin` 打成 App 可选的签名 `.mvota`：
 
@@ -38,6 +39,10 @@ python3 scripts/build_ota_package.py \
   build/firmware-nas/MimiVent.ino.bin \
   --key ~/.config/mimivent/firmware-signing/private.pem \
   --output build/ota/release-v0.7.1/MimiVent-Firmware-v0.7.1-nas.mvota
+python3 scripts/build_ota_package.py \
+  build/firmware-remote/MimiVent.ino.bin \
+  --key ~/.config/mimivent/firmware-signing/private.pem \
+  --output build/ota/release-v0.7.1/MimiVent-Firmware-v0.7.1-remote.mvota
 ```
 
 App 的“固件升级”页面只接受与设备传输类型匹配的签名 `.mvota`。发布前检查镜像目标标记、实际分区、固件版本、包头分块值、镜像 SHA-256 和设备内置公钥验签；发布时同时记录 `.bin` 与 `.mvota` 的 SHA-256。不要把 `.bin` 改扩展名冒充 `.mvota`。升级 App 与 Gateway 的版本组合见对应仓库的 README。
@@ -57,4 +62,4 @@ python3 scripts/build_ota_delta.py base.bin target.bin \
 
 私钥保存在仓库外的 `~/.config/mimivent/firmware-signing/private.pem`，文件权限为 `600`。它不能提交到 Git、发送到设备或放入 App。保留至少一份离线加密备份；私钥丢失后，已烧录的公钥无法验证新密钥签发的固件，必须通过 USB 刷入更新公钥的固件。
 
-设备公钥位于 `OtaManager.cpp`。轮换密钥时，先发布包含新公钥的固件，并以旧密钥签名完成升级；设备确认运行新固件后，再使用新密钥签署后续固件。当前尚未启用 ESP-IDF 硬件 Secure Boot，因此签名防止未经授权的无线固件安装，不防止可接触 Flash 的攻击者替换整个固件和公钥。
+`bash scripts/package_ota_targets.sh remote` 可生成 Remote 签名包，实际发布仍以异常恢复验收结果为准。设备公钥位于 `OtaManager.cpp`。轮换密钥时，先发布包含新公钥的固件，并以旧密钥签名完成升级；设备确认运行新固件后，再使用新密钥签署后续固件。当前尚未启用 ESP-IDF 硬件 Secure Boot，因此签名防止未经授权的无线固件安装，不防止可接触 Flash 的攻击者替换整个固件和公钥。
