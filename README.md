@@ -275,3 +275,9 @@ PIR 模块自身输出 HIGH 的保持时间由模块电位器控制；软件离�
 ## License
 
 本项目固件代码使用 MIT License，见 [LICENSE](LICENSE)。
+
+### Remote 连接排查
+
+在仓库根目录运行 `python3 scripts/check_remote_tls.py <设备配置的域名>`，默认端口 8883，可用 `--port` 指定。脚本仅使用源码里的根证书，不登录 MQTT。本机通过后仍需核对板上固件、设备时间和 TLS 记录大小。
+
+用 `python3 scripts/sample_heap.py --port <串口> --warmup 2 --seconds 130 --events` 预读两秒后再采样。采集前关闭其他串口读取程序。时间戳取自电脑，历史最低空闲堆可能出现在本次采样之前。
