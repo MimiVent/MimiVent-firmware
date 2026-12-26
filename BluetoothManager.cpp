@@ -4,10 +4,13 @@
 #include <NimBLEDevice.h>
 
 #include <algorithm>
+#include <utility>
+#include "FirmwareTransport.h"
 #include <cstring>
 
 #include "AppConfig.h"
 #include "ControlApi.h"
+#include "ControlForm.h"
 #include "FirmwareVersion.h"
 #include "SettingsStore.h"
 #include "OtaManager.h"
@@ -29,6 +32,10 @@ NimBLEServer* bleServer = nullptr;
 NimBLECharacteristic* responseCharacteristic = nullptr;
 volatile bool clientConnected = false;
 volatile bool responseBusy = false;
+// 忙时被拒的请求不能静默丢弃：记下它的 requestId，等当前响应发完补一帧 503。
+uint16_t busyReplyRequestId = 0;
+bool busyReplyPending = false;
+bool busyReplyLegacy = false;
 bool wasClientConnected = false;
 portMUX_TYPE requestMux = portMUX_INITIALIZER_UNLOCKED;
 char pendingRequest[kRequestBufferSize] = {};
@@ -76,19 +83,6 @@ String fieldAt(const String& packet, uint8_t wantedIndex, uint8_t* nextOffset) {
   if (separator < 0) return String();
   *nextOffset = static_cast<uint8_t>(separator + 1);
   return packet.substring(start, separator);
-}
-
-String formValue(const String& body, const char* key) {
-  const String prefix = String(key) + "=";
-  int start = 0;
-  while (start < body.length()) {
-    const int end = body.indexOf('&', start);
-    const String item = end < 0 ? body.substring(start) : body.substring(start, end);
-    if (item.startsWith(prefix)) return item.substring(prefix.length());
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return String();
 }
 
 bool parsePacket(const String& packet, ControlApiRequest* request) {
@@ -176,13 +170,24 @@ void writeU32(uint8_t* destination, uint32_t value) {
   destination[3] = static_cast<uint8_t>(value >> 24U);
 }
 
+void clearQueuedResponse() {
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  // ESP32 String 赋空只清长度。保留常规轮询容量，大统计回复在最后一片后归还堆。
+  if (queuedResponse.length() > 1280 || !clientConnected) {
+    String released(std::move(queuedResponse));
+    responseBufferReserved = false;
+    return;
+  }
+#endif
+  queuedResponse = "";
+}
+
 void queueResponse(const ControlApiResponse& response, uint16_t requestId,
                    bool legacy = false) {
   // 预分配容量后反复复用同一块缓冲：每秒一次的轮询若每次都重新分配
   // 586 字节，会把堆切成碎片，WiFi TLS 握手随之失败。
   if (!responseBufferReserved) {
-    queuedResponse.reserve(1280);
-    responseBufferReserved = true;
+    responseBufferReserved = queuedResponse.reserve(1280);
   }
   queuedResponse = String(response.statusCode) + '\n' + response.body + '\n';
   queuedResponseLegacy = legacy;
@@ -200,7 +205,7 @@ void queueResponse(const ControlApiResponse& response, uint16_t requestId,
 void sendNextResponseChunk(unsigned long nowMs) {
   if (!clientConnected || !queuedResponse.length()) {
     if (responseBusy || queuedResponse.length()) {
-      queuedResponse = "";
+      clearQueuedResponse();
       queuedResponseOffset = 0;
       responseNotifyFailures = 0;
       portENTER_CRITICAL(&requestMux);
@@ -222,7 +227,7 @@ void sendNextResponseChunk(unsigned long nowMs) {
       if (nowMs - responseLastProgressMs > 2000UL || responseNotifyFailures >= 20) {
         Serial.printf("BLE notification failed, dropping response request=%u failures=%u\n",
                       activeRequestId, responseNotifyFailures);
-        queuedResponse = "";
+        clearQueuedResponse();
         queuedResponseOffset = 0;
         queuedResponseChunkCount = 0;
         responseNotifyFailures = 0;
@@ -237,7 +242,7 @@ void sendNextResponseChunk(unsigned long nowMs) {
     responseLastProgressMs = nowMs;
     responseNotifyFailures = 0;
     if (queuedResponseOffset >= queuedResponse.length()) {
-      queuedResponse = "";
+      clearQueuedResponse();
       queuedResponseOffset = 0;
       queuedResponseLegacy = false;
       portENTER_CRITICAL(&requestMux);
@@ -252,7 +257,7 @@ void sendNextResponseChunk(unsigned long nowMs) {
   const size_t headerSize = firstFragment ? kFirstFrameHeaderSize : kFramePrefixSize;
   if (mtuPayload <= headerSize || queuedResponse.length() > 0xFFFFU) {
     Serial.println("BLE response framing error: invalid MTU or response length");
-    queuedResponse = "";
+    clearQueuedResponse();
     portENTER_CRITICAL(&requestMux);
     responseBusy = false;
     portEXIT_CRITICAL(&requestMux);
@@ -282,7 +287,7 @@ void sendNextResponseChunk(unsigned long nowMs) {
     if (nowMs - responseLastProgressMs > 2000UL || responseNotifyFailures >= 20) {
       Serial.printf("BLE notification failed, dropping response request=%u failures=%u\n",
                     activeRequestId, responseNotifyFailures);
-      queuedResponse = "";
+      clearQueuedResponse();
       queuedResponseOffset = 0;
       queuedResponseChunkCount = 0;
       responseNotifyFailures = 0;
@@ -301,7 +306,7 @@ void sendNextResponseChunk(unsigned long nowMs) {
     Serial.printf("BLE response sent: request=%u, fragments=%u, mtu=%u, bytes=%u\n",
                   activeRequestId, queuedResponseChunkCount, peerMtu,
                   static_cast<unsigned>(queuedResponse.length()));
-    queuedResponse = "";
+    clearQueuedResponse();
     queuedResponseOffset = 0;
     portENTER_CRITICAL(&requestMux);
     responseBusy = false;
@@ -444,8 +449,12 @@ class CommandCallbacks final : public NimBLECharacteristicCallbacks {
     if (incoming.size() <= prefixLength) return;
     portENTER_CRITICAL(&requestMux);
     if (requestPending || responseBusy) {
+      busyReplyRequestId = legacy ? 0 : (static_cast<uint16_t>(bytes[0]) |
+          (static_cast<uint16_t>(bytes[1]) << 8U));
+      busyReplyLegacy = legacy;
+      busyReplyPending = true;
       portEXIT_CRITICAL(&requestMux);
-      Serial.println("BLE command rejected: request queue is busy");
+      Serial.println("BLE command rejected: request queue busy, 503 queued");
       return;
     }
     pendingRequestId = legacy ? 0 : static_cast<uint16_t>(bytes[0]) |
@@ -557,10 +566,11 @@ void bluetoothManagerUpdate() {
   if (!clientConnected && wasClientConnected) {
     bleServer->startAdvertising();
     wasClientConnected = false;
-    queuedResponse = "";
+    clearQueuedResponse();
     queuedResponseOffset = 0;
     portENTER_CRITICAL(&requestMux);
     responseBusy = false;
+    busyReplyPending = false;
     portEXIT_CRITICAL(&requestMux);
   } else if (clientConnected && !wasClientConnected) {
     wasClientConnected = true;
@@ -632,4 +642,16 @@ void bluetoothManagerUpdate() {
   sendNextWifiResponseChunk(millis());
 #endif
   sendNextResponseChunk(millis());
+
+  // 当前响应发完后补一帧 503 BUSY，让 App 立刻重试，而不是干等 6 秒超时。
+  if (busyReplyPending && clientConnected && !responseBusy) {
+    portENTER_CRITICAL(&requestMux);
+    const uint16_t rejectedId = busyReplyRequestId;
+    const bool rejectedLegacy = busyReplyLegacy;
+    busyReplyPending = false;
+    portEXIT_CRITICAL(&requestMux);
+    ControlApiResponse busyReply{503, "application/json; charset=utf-8",
+                                 "{\"error\":\"busy\"}"};
+    queueResponse(busyReply, rejectedId, rejectedLegacy);
+  }
 }

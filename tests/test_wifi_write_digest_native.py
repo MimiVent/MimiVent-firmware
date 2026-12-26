@@ -11,11 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 class WriteDigestTest(unittest.TestCase):
     def test_digest_persistence_legacy_and_rollback(self):
         source = (ROOT / 'WifiControlService.cpp').read_text()
-        records = source[source.index('struct WriteRecord {'):source.index('String formValue(')]
+        records = source[source.index('constexpr size_t kWriteCapacity='):source.index('bool uuidValid(')]
         lookup = source[source.index('int findWrite('):source.index('int beginWrite(')]
         writes = source[source.index('int beginWrite('):source.index('\n}\n\nvoid wifiControlServiceBegin()')]
         harness = r'''
 #include "Arduino.h"
+#include "ControlForm.h"
 #include "SPIFFS.h"
 #include <cassert>
 #include <map>
@@ -72,23 +73,43 @@ void installPrevious(){
  files["/wifi-requests-b.bin"]={bytes,bytes+sizeof(old)};
 }
 int main(){
+ static_assert(sizeof(PersistSlot)==2824, "unexpected on-disk layout");
+ static_assert(sizeof(writeSlot)+sizeof(writeRuntime)<3200, "unexpected resident cost");
+ assert(formValue("&modeExtra=no&mode=first=x&mode=last&", "mode")=="first=x");
+ assert(formValue("x=abc&mode=&mode=val", "mode").length()==0);
+ assert(formValue("x=1&mode&stage=3", "mode").length()==0);
+ assert(formValue("x=1&mode&stage=3", "stage")=="3");
+ assert(formValue("/api/events?start=50&end=200", "start", 12)=="50");
+ assert(formValue("/api/events?start=50&end=200", "end", 12)=="200");
  uint8_t onHash[32]{},offHash[32]{};onHash[0]=1;offHash[0]=2;
  int slot=-1;
  installPrevious();reboot();
- assert(writes[0].used&&writes[0].code==200&&!strcmp(writes[0].id,"00000001-abcd-4000-8000-000000000abc"));
+ assert(writes[0].used&&writes[0].code==200&&findWrite("00000001-abcd-4000-8000-000000000abc",phone)==0);
+ assert(findWrite(firstId,"1123456789abcdef0123456789abcdef")==-1);
+ assert(findWrite(firstId,"short")==-1);
  assert(writes[0].createdAtUtc==0&&writes[0].hasBodyHash&&writes[0].bodyHash[0]==7);
  slot=beginWrite(secondId,phone,"/api/timed",onHash,100);assert(slot==1);
  PersistSlot migrated{};assert(readSlot("req-a",migrated)&&migrated.items[0].createdAtUtc==fakeUtc);
  reboot();assert(writes[0].createdAtUtc==fakeUtc&&writes[1].createdAtUtc==fakeUtc);
  files.clear();blobs.clear();
  reboot();slot=beginWrite(firstId,phone,"/api/timed",onHash,100);
- assert(slot==0);completeWrite(slot,200,"{}");
+ assert(slot==0&&writeRuntime[slot].currentBoot);
+ assert(!needsBackfill&&persistSeq==1);
+ completeWrite(slot,200);assert(persistSeq==2);
+ assert(verifyWrites("/wifi-requests-a.bin"));
+ auto& disk=files["/wifi-requests-a.bin"];
+ for(size_t idx:{size_t(0),size_t(128),disk.size()-1}){
+  disk[idx]^=1;assert(!verifyWrites("/wifi-requests-a.bin"));disk[idx]^=1;
+ }
+ disk.pop_back();assert(!verifyWrites("/wifi-requests-a.bin"));
+ reboot();assert(findWrite(firstId,phone)==0&&writes[0].code==0&&!writeRuntime[0].currentBoot);
+ completeWrite(0,200);
  assert(writeConflict(writes[0],"/api/timed",onHash)==nullptr);
  assert(!strcmp(writeConflict(writes[0],"/api/timed",offHash),"REQUEST_ID_CONFLICT"));
  assert(!strcmp(writeConflict(writes[0],"/api/auto",onHash),"REQUEST_ID_CONFLICT"));
  reboot();assert(writes[0].hasBodyHash&&writes[0].code==200);
  assert(findWrite(firstId,phone)==0);
- assert(!strcmp(writes[0].id,"00000001-abcd-4000-8000-000000000abc"));
+ assert(findWrite("00000001-abcd-4000-8000-000000000abc",phone)==0);
  assert(writeConflict(writes[0],"/api/timed",onHash)==nullptr);
  assert(!strcmp(writeConflict(writes[0],"/api/timed",offHash),"REQUEST_ID_CONFLICT"));
  PersistSlot damaged{};assert(readSlot("req-a",damaged)||readSlot("req-b",damaged));
@@ -100,7 +121,7 @@ int main(){
  assert(blobs.empty());reboot();assert(writes[0].used&&!writes[0].hasBodyHash);
  installLegacy<32>();reboot();assert(writes[0].used&&writes[0].code==200&&!writes[0].hasBodyHash);
  slot=beginWrite(secondId,phone,"/api/timed",onHash,100);assert(slot==1);
- completeWrite(slot,200,"{}");reboot();
+ completeWrite(slot,200);reboot();
  assert(!writes[0].hasBodyHash&&writes[1].hasBodyHash);
  assert(writeConflict(writes[1],"/api/timed",onHash)==nullptr);
  for(size_t i=2;i<kWriteCapacity;++i){char id[37];snprintf(id,sizeof(id),"%08x-0000-4000-8000-000000000000",unsigned(i+10));
@@ -111,7 +132,7 @@ int main(){
  assert(beginWrite(nextId,phone,"/api/timed",offHash,100)==-2);
  assert(files==protectedWrites);assert(findWrite(firstId,phone)==0);
  fakeMillis=1234;reboot();
- assert(writes[0].at==1234&&findWrite(firstId,phone)==0);
+ assert(writeRuntime[0].at==1234&&findWrite(firstId,phone)==0);
  // UTC age, not millis from the latest boot, governs persisted records.
  fakeUtc+=599;assert(beginWrite(nextId,phone,"/api/timed",offHash,1234+kWriteRetentionMs*2)==-2);
  assert(findWrite(firstId,phone)==0);
@@ -120,14 +141,16 @@ int main(){
  assert(beginWrite(nextId,phone,"/api/timed",offHash,4)==-2);
  fakeUtc+=1;
  const auto previous=writes[0];spiffsWriteFailure=true;
+ const auto previousSeq=persistSeq;
  assert(beginWrite(nextId,phone,"/api/timed",offHash,700000)==-1);
+ assert(previousSeq==persistSeq&&writeRuntime[0].at==3&&!writeRuntime[0].currentBoot);
  assert(!memcmp(&previous,&writes[0],sizeof(previous)));spiffsWriteFailure=false;
  // At the actual UTC retention boundary the oldest record becomes reusable.
  assert(beginWrite(nextId,phone,"/api/timed",offHash,700000)==0);
  assert(writeConflict(writes[0],"/api/timed",offHash)==nullptr);
- uint8_t packed[16];char text[37];
- assert(packId(firstId,packed,true));unpackId(packed,text,true);
- assert(!strcmp(text,"00000001-abcd-4000-8000-000000000abc"));
+ uint8_t packed[16]{};
+ const uint8_t expected[16]={0,0,0,1,0xab,0xcd,0x40,0,0x80,0,0,0,0,0,0xa,0xbc};
+ assert(packId(firstId,packed,true)&&!memcmp(packed,expected,sizeof(expected)));
  assert(!packId("bad",packed,true));
  assert(sizeof(PersistSlot)<=sizeof(LegacyPersistSlot<32>));
  // Persisted UTC survives a restart and is copied into the recovered record.
@@ -149,6 +172,6 @@ int main(){
             path = Path(directory)
             (path / 'test.cpp').write_text(harness)
             subprocess.run([compiler, '-std=c++17', '-fsanitize=address,undefined',
-                            '-I', str(ROOT / 'tests/native_support'), str(path / 'test.cpp'),
+                            '-I', str(ROOT / 'tests/native_support'), '-I', str(ROOT), str(path / 'test.cpp'),
                             '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True)

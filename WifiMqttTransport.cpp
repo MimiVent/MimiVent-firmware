@@ -2,6 +2,7 @@
 
 #if MIMIVENT_ENABLE_WIFI && MIMIVENT_WIFI_READ_CONTROL
 #include "ControlApi.h"
+#include "ControlForm.h"
 #include "OtaManager.h"
 #include "StatisticsStore.h"
 #include "WifiBindingStore.h"
@@ -150,6 +151,7 @@ const char* configState = "unconfigured";
 std::atomic<bool> connected{false};
 #if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
 std::atomic<bool> reconnectRequested{false};
+std::atomic<uint32_t> subscriptionStartedAt{0};
 uint32_t reconnectDelayMs = 1000;
 uint32_t nextClientStartAt = 0;
 bool sntpStartRequested = false;
@@ -389,6 +391,17 @@ String errorJson(const char* error) {
   return result;
 }
 
+bool validQueryId(const char* value) {
+  if (!value || strlen(value) != 36) return false;
+  for (size_t i = 0; i < 36; ++i) {
+    const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+    if (dash ? value[i] != '-' : !isxdigit(static_cast<unsigned char>(value[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool publishText(const char* topic, const char* payload, int qos, bool retain) {
   if (!client || !connected) return false;
   // 由 MQTT 任务发送，避免 socket 超时阻塞 PIR/风机主循环。
@@ -404,24 +417,46 @@ bool publishText(const char* topic, const char* payload, int qos, bool retain) {
   return true;
 }
 
-bool publishAck(const char* requestId, uint16_t status, const String& body, const char* phase=nullptr) {
-  cJSON* root = cJSON_CreateObject();
-  if (!root) {++enqueueFailures;return false;}
-  cJSON_AddNumberToObject(root, "version", 2);
-  cJSON_AddStringToObject(root, "requestId", requestId ? requestId : "");
-  cJSON_AddStringToObject(root, "status", phase ? phase : (status < 400 ? "applied" : "rejected"));
-  cJSON_AddNumberToObject(root, "httpStatus", status);
-  cJSON* parsed = cJSON_ParseWithLength(body.c_str(), body.length());
-  if (parsed) cJSON_AddItemToObject(root, "body", parsed);
-  else cJSON_AddStringToObject(root, "error", "INVALID_RESPONSE");
-  char* raw = cJSON_PrintUnformatted(root);
-  bool queued=false;
-  if (raw) {
-    queued=publishText(ackTopic, raw, 1, false);
-    cJSON_free(raw);
-  }else ++enqueueFailures;
-  cJSON_Delete(root);
-  return queued;
+bool publishAck(const char* requestId, uint16_t status, const char* body,
+                const char* proof = nullptr, uint32_t issued = 0) {
+  // 直接编码的字段只允许已验证的 UUID、本机生成的十六进制 challenge 和固定常量。
+  const char* id = validQueryId(requestId) ? requestId : "";
+  char raw[256];
+  int n;
+  if (proof) {
+    if (!*id || strlen(proof) != 64 || strspn(proof, "0123456789abcdef") != 64) {
+      ++enqueueFailures;
+      return false;
+    }
+    n = snprintf(raw, sizeof(raw),
+        R"({"version":2,"requestId":"%s","status":"ready","httpStatus":200,"body":{"issuedAtMs":%lu,"challenge":"%s"}})",
+        id, static_cast<unsigned long>(issued), proof);
+  } else if (status == 200 && body && !strcmp(body, R"({"ok":true})")) {
+    n = snprintf(raw, sizeof(raw),
+        R"({"version":2,"requestId":"%s","status":"applied","httpStatus":200,"body":{"ok":true}})", id);
+  } else {
+    // 其他回执保留完整 JSON 编码，不使用固定缓冲截断，也不拼接未校验的正文。
+    cJSON* root = cJSON_CreateObject();
+    cJSON* parsed = body ? cJSON_ParseWithLength(body, strlen(body)) : nullptr;
+    const bool header = root && cJSON_AddNumberToObject(root, "version", 2) &&
+        cJSON_AddStringToObject(root, "requestId", id) &&
+        cJSON_AddStringToObject(root, "status", status < 400 ? "applied" : "rejected") &&
+        cJSON_AddNumberToObject(root, "httpStatus", status);
+    const bool attached = header && cJSON_IsObject(parsed) && cJSON_AddItemToObject(root, "body", parsed);
+    if (!attached) cJSON_Delete(parsed);
+    const bool complete = attached || (header && cJSON_AddStringToObject(root, "error", "INVALID_RESPONSE"));
+    char* encoded = complete ? cJSON_PrintUnformatted(root) : nullptr;
+    cJSON_Delete(root);
+    if (!encoded) { ++enqueueFailures; return false; }
+    const bool queued = publishText(ackTopic, encoded, 1, false);
+    cJSON_free(encoded);
+    return queued;
+  }
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(raw)) {
+    ++enqueueFailures;
+    return false;
+  }
+  return publishText(ackTopic, raw, 1, false);
 }
 
 bool requiredString(cJSON* root, const char* name, const char** value) {
@@ -429,33 +464,6 @@ bool requiredString(cJSON* root, const char* name, const char** value) {
   if (!cJSON_IsString(item) || !item->valuestring) return false;
   *value = item->valuestring;
   return true;
-}
-
-bool validQueryId(const char* value) {
-  if (!value || strlen(value) != 36) return false;
-  for (size_t i = 0; i < 36; ++i) {
-    const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
-    if (dash ? value[i] != '-' : !isxdigit(static_cast<unsigned char>(value[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-String queryValue(const String& path, const char* key) {
-  const int queryAt = path.indexOf('?');
-  if (queryAt < 0) return String();
-  const String prefix = String(key) + "=";
-  const String query = path.substring(queryAt + 1);
-  int start = 0;
-  while (start <= query.length()) {
-    const int end = query.indexOf('&', start);
-    const String item = end < 0 ? query.substring(start) : query.substring(start, end);
-    if (item.startsWith(prefix)) return item.substring(prefix.length());
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return String();
 }
 
 bool publishQueryChunk(const char* queryId, uint16_t status, uint16_t index,
@@ -503,7 +511,8 @@ bool publishStandaloneQueryReply(const char* queryId, uint16_t status,
 }
 
 void resetPendingQueryReply() {
-  pendingQueryBody = String();
+  // 移动构造让旧缓冲随临时对象析构，赋空仍会保留最大查询的容量。
+  { String released(std::move(pendingQueryBody)); }
   pendingQueryId[0] = '\0';
   pendingQueryChunkIndex = pendingQueryChunkCount = 0;
   pendingQueryPublishFailures = 0;
@@ -825,7 +834,9 @@ void updateQueryReply() {
       uint32_t(now - pendingQueryLastActionAt) >= kQueryChunkPacingMs) {
     const size_t begin = pendingQueryOffsets[pendingQueryChunkIndex];
     const size_t end = pendingQueryOffsets[pendingQueryChunkIndex + 1];
-    const String part = pendingQueryBody.substring(begin, end);
+    String part = pendingQueryBody.substring(begin, end);
+    // 切片分配失败时绝不能发送空片；保留原正文，沿用入队失败重试。
+    const bool completePart = part.length() == end - begin;
     char queryId[37];
     strlcpy(queryId, pendingQueryId, sizeof(queryId));
     const uint16_t status = pendingQueryStatus;
@@ -836,11 +847,19 @@ void updateQueryReply() {
     pendingQueryAwaitingAck = true;
     pendingQueryLastActionAt = now;
     xSemaphoreGive(queryReplyMutex);
-    const bool queued = publishQueryChunk(queryId, status, index, count, part);
+    const bool queued = completePart && publishQueryChunk(queryId, status, index, count, part);
     if (xSemaphoreTake(queryReplyMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
     // 发送期间最后一片 ACK 可能已清槽并接收了下一条查询。
     if (pendingQueryReply && strcmp(queryId, pendingQueryId) == 0 &&
         index == pendingQueryChunkIndex) {
+      // 只有末片之前的所有片均已确认，才可将当前切片转作重试缓冲。
+      // 先移走大正文，避免 String 移动赋值复用原来的大容量。
+      if (completePart && begin > 0 && index + 1 == count) {
+        { String released(std::move(pendingQueryBody)); }
+        pendingQueryBody = std::move(part);
+        pendingQueryOffsets[index] = 0;
+        pendingQueryOffsets[index + 1] = end - begin;
+      }
       if (queued) {
         pendingQueryPublishFailures = 0;
       } else {
@@ -855,6 +874,18 @@ void updateQueryReply() {
   }
   xSemaphoreGive(queryReplyMutex);
 }
+
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+// 仅在连接边界和查询响应生成时采样，不在每秒状态检查中增加串口负载。
+void logRemotePhase(const char* phase) {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  Serial.printf("[mqtt-phase] %s utc=%lld up_ms=%llu free=%u largest=%u\n", phase,
+                static_cast<long long>(time(nullptr)),
+                static_cast<unsigned long long>(esp_timer_get_time() / 1000),
+                static_cast<unsigned>(heap_caps_get_free_size(caps)),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(caps)));
+}
+#endif
 
 void handleQuery(const char* payload, size_t length, bool retained) {
   cJSON* root = cJSON_ParseWithLength(payload, length);
@@ -876,56 +907,69 @@ void handleQuery(const char* payload, size_t length, bool retained) {
     return;
   }
 
+  char replyId[37];
+  memcpy(replyId, queryId, sizeof(replyId));
   ControlApiRequest request;
   request.method = "GET";
-  const String fullPath(path);
-  const int queryAt = fullPath.indexOf('?');
-  request.path = queryAt < 0 ? fullPath : fullPath.substring(0, queryAt);
-  if (request.path != "/api/status" && request.path != "/api/settings" &&
-      request.path != "/api/stats" && request.path != "/api/stats/range" &&
-      request.path != "/api/events") {
-    publishQueryReply(queryId, 404, "{\"error\":\"QUERY_PATH_NOT_ALLOWED\"}");
+  {
+    const String fullPath(path);
     cJSON_Delete(root);
-    return;
+    const int queryAt = fullPath.indexOf('?');
+    request.path = queryAt < 0 ? fullPath : fullPath.substring(0, queryAt);
+    if (request.path != "/api/status" && request.path != "/api/settings" &&
+        request.path != "/api/stats" && request.path != "/api/stats/range" &&
+        request.path != "/api/events") {
+      publishQueryReply(replyId, 404, "{\"error\":\"QUERY_PATH_NOT_ALLOWED\"}");
+      return;
+    }
+    if (queryAt >= 0) {
+      request.mode = formValue(fullPath, "mode", queryAt + 1);
+      request.eventStart = formValue(fullPath, "start", queryAt + 1);
+      request.eventEnd = formValue(fullPath, "end", queryAt + 1);
+      request.eventKind = formValue(fullPath, "kind", queryAt + 1);
+      request.eventOffset = formValue(fullPath, "offset", queryAt + 1);
+      request.eventBeforeId = formValue(fullPath, "beforeId", queryAt + 1);
+      request.eventDataEpoch = formValue(fullPath, "dataEpoch", queryAt + 1);
+      request.eventLimit = formValue(fullPath, "limit", queryAt + 1);
+      request.rangeFrom = formValue(fullPath, "from", queryAt + 1);
+      request.rangeTo = formValue(fullPath, "to", queryAt + 1);
+      request.rangeTz = formValue(fullPath, "tzOffsetSeconds", queryAt + 1);
+    }
   }
-  request.mode = queryValue(fullPath, "mode");
-  request.eventStart = queryValue(fullPath, "start");
-  request.eventEnd = queryValue(fullPath, "end");
-  request.eventKind = queryValue(fullPath, "kind");
-  request.eventOffset = queryValue(fullPath, "offset");
-  request.eventBeforeId = queryValue(fullPath, "beforeId");
-  request.eventDataEpoch = queryValue(fullPath, "dataEpoch");
-  request.eventLimit = queryValue(fullPath, "limit");
-  request.rangeFrom = queryValue(fullPath, "from");
-  request.rangeTo = queryValue(fullPath, "to");
-  request.rangeTz = queryValue(fullPath, "tzOffsetSeconds");
   ControlApiResponse response = controlApiDispatch(request);
-  publishQueryReply(queryId, response.statusCode, std::move(response.body));
-  cJSON_Delete(root);
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  logRemotePhase("query");
+#endif
+  publishQueryReply(replyId, response.statusCode, std::move(response.body));
 }
 
-String freshnessProof(const char* id,const char* token,const char* path,const char* body,uint32_t issued) {
-  const String data=String(id)+"\n"+token+"\n"+path+"\n"+body+"\n"+String(issued);
+bool freshnessProof(const char* data, size_t length, char (&hex)[65]) {
   uint8_t hash[32];
   const auto* info=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
   if(!info){
     Serial.println("[mqtt] hmac: sha256 info unavailable");
-    return String();
+    return false;
   }
   const int rc=mbedtls_md_hmac(info,freshnessKey,sizeof(freshnessKey),
-      reinterpret_cast<const uint8_t*>(data.c_str()),data.length(),hash);
+      reinterpret_cast<const uint8_t*>(data),length,hash);
   if(rc!=0){
     // mbedtls_md_hmac 内部会 malloc md context，内存紧张时失败。
     Serial.printf("[mqtt] hmac failed rc=%d heap=%u largest=%u\n",rc,
                   static_cast<unsigned>(ESP.getFreeHeap()),
                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
-    return String();
+    return false;
   }
-  char hex[65];for(size_t i=0;i<32;++i)snprintf(hex+i*2,3,"%02x",hash[i]);
-  return String(hex);
+  constexpr char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof(hash); ++i) {
+    hex[2*i] = digits[hash[i] >> 4];
+    hex[2*i+1] = digits[hash[i] & 15];
+  }
+  hex[64] = '\0';
+  return true;
 }
 
-void handleCommand(const char* payload, size_t length, bool retained) {
+// 仅从 MQTT 收包回调同步调用。解析后字符串由 cJSON 持有，可复用接收区。
+void handleCommand(char* payload, size_t length, bool retained) {
   cJSON* root = cJSON_ParseWithLength(payload, length);
   if (!root) {
     publishAck("", 400, "{\"error\":\"INVALID_JSON\"}");
@@ -934,7 +978,7 @@ void handleCommand(const char* payload, size_t length, bool retained) {
   const char *requestId = nullptr, *path = nullptr, *body = nullptr, *token = nullptr;
   cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "version");
   if (retained || !cJSON_IsNumber(version) || version->valueint != 2 ||
-      !requiredString(root, "requestId", &requestId) ||
+      !requiredString(root, "requestId", &requestId) || !validQueryId(requestId) ||
       !requiredString(root, "path", &path) ||
       !requiredString(root, "body", &body) ||
       !requiredString(root, "token", &token)) {
@@ -942,36 +986,62 @@ void handleCommand(const char* payload, size_t length, bool retained) {
     cJSON_Delete(root);
     return;
   }
+  const char *phase = nullptr, *challenge = nullptr;
+  requiredString(root, "phase", &phase);
+  const bool prepare = phase && !strcmp(phase, "prepare");
+  uint32_t issued;
+  if (prepare) {
+    const auto auth = wifiBindingAuthorize(token, millis());
+    if (!auth.valid || auth.pending) {
+      publishAck(requestId, 401, R"({"error":"BINDING_INVALID"})");
+      cJSON_Delete(root);
+      return;
+    }
+    issued = millis();
+  } else {
+    const auto* stamp = cJSON_GetObjectItemCaseSensitive(root, "issuedAtMs");
+    if (!phase || strcmp(phase, "execute") || !requiredString(root, "challenge", &challenge) ||
+        !cJSON_IsNumber(stamp) || stamp->valuedouble < 0 || stamp->valuedouble > UINT32_MAX ||
+        stamp->valuedouble != static_cast<uint32_t>(stamp->valuedouble)) {
+      publishAck(requestId, 400, R"({"error":"FRESHNESS_REQUIRED"})");
+      cJSON_Delete(root);
+      return;
+    }
+    issued = static_cast<uint32_t>(stamp->valuedouble);
+  }
+
+  // 保持原签名输入逐字节不变。只按已知字段长度还原分隔符，不按内容查找换行。
+  const int n = snprintf(payload, length + 1, "%s\n%s\n%s\n%s\n%lu",
+                         requestId, token, path, body, static_cast<unsigned long>(issued));
+  char proof[65];
+  if (n <= 0 || static_cast<size_t>(n) > length || !freshnessProof(payload, n, proof)) {
+    publishAck(requestId, 503, R"({"error":"RESOURCE_BUSY"})");
+    cJSON_Delete(root);
+    return;
+  }
+  const size_t tokenAt = strlen(requestId) + 1;
+  const size_t pathAt = tokenAt + strlen(token) + 1;
+  const size_t bodyAt = pathAt + strlen(path) + 1;
+  payload[tokenAt-1] = payload[pathAt-1] = payload[bodyAt-1] = payload[bodyAt+strlen(body)] = '\0';
+  const bool valid = prepare || !strcmp(proof, challenge);
+  cJSON_Delete(root);
+  // 下方仅使用接收区内的字段；执行、落盘、回执都不再持有请求树。
+  if (prepare) {
+    publishAck(payload, 200, nullptr, proof, issued);
+    return;
+  }
+  if (!valid) {
+    publishAck(payload, 409, R"({"error":"COMMAND_EXPIRED"})");
+    return;
+  }
   uint16_t status = 500;
   String response;
-  const char* phase=nullptr;requiredString(root,"phase",&phase);
-  if(phase&&!strcmp(phase,"prepare")) {
-    const auto auth=wifiBindingAuthorize(token,millis());
-    if(!auth.valid||auth.pending){publishAck(requestId,401,"{\"error\":\"BINDING_INVALID\"}");cJSON_Delete(root);return;}
-    const uint32_t issued=millis();
-    const String proof=freshnessProof(requestId,token,path,body,issued);
-    if(proof.length()!=64){publishAck(requestId,503,"{\"error\":\"RESOURCE_BUSY\"}");cJSON_Delete(root);return;}
-    response="{\"issuedAtMs\":"+String(issued)+",\"challenge\":\""+proof+"\"}";
-    publishAck(requestId,200,response,"ready");cJSON_Delete(root);return;
+  if (!wifiControlServiceCommand(payload + tokenAt, payload, payload + pathAt, payload + bodyAt,
+                                 issued, &status, &response)) {
+    publishAck(payload, 503, R"({"error":"RESOURCE_BUSY"})");
+    return;
   }
-  const char* proof=nullptr;
-  auto* issuedValue=cJSON_GetObjectItemCaseSensitive(root,"issuedAtMs");
-  if(!phase||strcmp(phase,"execute")||!requiredString(root,"challenge",&proof)||
-      !cJSON_IsNumber(issuedValue)||issuedValue->valuedouble<0||issuedValue->valuedouble>UINT32_MAX||
-      issuedValue->valuedouble!=static_cast<uint32_t>(issuedValue->valuedouble)) {
-    publishAck(requestId,400,"{\"error\":\"FRESHNESS_REQUIRED\"}");cJSON_Delete(root);return;
-  }
-  const uint32_t issued=static_cast<uint32_t>(issuedValue->valuedouble);
-  const String expected=freshnessProof(requestId,token,path,body,issued);
-  if(expected.length()!=64||expected!=proof) {
-    publishAck(requestId,409,"{\"error\":\"COMMAND_EXPIRED\"}");cJSON_Delete(root);return;
-  }
-  if (!wifiControlServiceCommand(token, requestId, path, body, issued, &status, &response)) {
-    status = 503;
-    response = "{\"error\":\"RESOURCE_BUSY\"}";
-  }
-  publishAck(requestId, status, response);
-  cJSON_Delete(root);
+  publishAck(payload, status, response.c_str());
 }
 
 void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
@@ -979,8 +1049,11 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
   if (!event) return;
   if (eventId == MQTT_EVENT_CONNECTED) {
     Serial.println("[mqtt] CONNECTED");
-    connected = true;
     commandReady=false;
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+    subscriptionStartedAt = millis();
+#endif
+    connected = true;
     queryReady=false;
     commandSubscribed=false;
     querySubscribed=false;
@@ -1051,7 +1124,7 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
     }
     if (statePublishMutex && xSemaphoreTake(statePublishMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       statePublishGate.recordSuccess();
-      pendingStatePayload = String();
+      { String released(std::move(pendingStatePayload)); }
       xSemaphoreGive(statePublishMutex);
     }
     if (queryReplyMutex && xSemaphoreTake(queryReplyMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -1065,12 +1138,11 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
                     event->error_handle->esp_transport_sock_errno,
                     event->error_handle->connect_return_code);
 #if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
-      // 只在“握手真的失败”时打印：正常断开（对端关闭）也会走 ERROR 事件，
-      // 那时 esp=0x8008 会误导成故障。connect_return_code!=0 才是连接失败。
-      const bool handshakeFailed = event->error_handle->connect_return_code != 0 ||
+      // 传输错误也可能出现在已建连后的关闭阶段，不能仅凭此行判定握手失败。
+      const bool hasTlsDetail = event->error_handle->connect_return_code != 0 ||
           event->error_handle->esp_tls_last_esp_err != 0;
       constexpr uint32_t heapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-      if (handshakeFailed) Serial.printf("[mqtt-tls] esp=0x%x stack=%d verify=0x%x free=%u largest=%u\n",
+      if (hasTlsDetail) Serial.printf("[mqtt-tls] esp=0x%x stack=%d verify=0x%x free=%u largest=%u\n",
                     static_cast<unsigned>(event->error_handle->esp_tls_last_esp_err),
                     event->error_handle->esp_tls_stack_err,
                     static_cast<unsigned>(event->error_handle->esp_tls_cert_verify_flags),
@@ -1124,11 +1196,20 @@ void eventHandler(void*, esp_event_base_t, int32_t eventId, void* eventData) {
 
 void destroyClient() {
   if (!client) return;
+  if (connected) publishText(availabilityTopic, "offline", 1, true);
+  // 持锁前停止旧任务，避免末次回调在清理之后重新写入旧会话数据。
+  esp_mqtt_client_stop(client);
+  esp_mqtt_client_destroy(client);
+  client = nullptr;
+  incomingLength = incomingExpected = 0;
+#if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
+  // 此时没有新客户端，停止期间产生的断线请求只属于旧会话。
+  reconnectRequested.store(false, std::memory_order_release);
+#endif
   if (queryReplyMutex && xSemaphoreTake(queryReplyMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     resetPendingQueryReply();
     xSemaphoreGive(queryReplyMutex);
   }
-  if (connected) publishText(availabilityTopic, "offline", 1, true);
   connected = false;
   commandReady=false;
   queryReady=false;
@@ -1139,12 +1220,9 @@ void destroyClient() {
   }
   if (statePublishMutex && xSemaphoreTake(statePublishMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     statePublishGate.recordSuccess();
-    pendingStatePayload = String();
+    { String released(std::move(pendingStatePayload)); }
     xSemaphoreGive(statePublishMutex);
   }
-  esp_mqtt_client_stop(client);
-  esp_mqtt_client_destroy(client);
-  client = nullptr;
 }
 
 bool startClient() {
@@ -1158,6 +1236,7 @@ bool startClient() {
   const char* device = wifiBindingDeviceId();
 #if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
   if (!remoteClockReady()) return false;
+  logRemotePhase("start");
   snprintf(brokerUri, sizeof(brokerUri), "mqtts://%s:%u", config.host,
            static_cast<unsigned>(config.port));
 #else
@@ -1303,12 +1382,21 @@ void wifiMqttUpdate() {
   }
 #if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
   if (connected) {
-    reconnectRequested.store(false, std::memory_order_release);
-    reconnectDelayMs = 1000;
-    nextClientStartAt = 0;
+    // 命令订阅未成功时不会发布心跳，可能永远等不到触发重试的发布确认。
+    // 只在控制通道可用后复位退避；不能清除并发到达的断线通知。
+    constexpr uint32_t kCommandSubscribeTimeoutMs = 15000;
+    if (commandReady) {
+      reconnectDelayMs = 1000;
+      nextClientStartAt = 0;
+    } else if (uint32_t(millis() - subscriptionStartedAt) >= kCommandSubscribeTimeoutMs &&
+               connected && !commandReady) {
+      Serial.println("[mqtt] command subscription timeout");
+      reconnectRequested.store(true, std::memory_order_release);
+    }
   }
   if (reconnectRequested.exchange(false, std::memory_order_acq_rel) && client) {
     destroyClient();
+    logRemotePhase("released");
     nextClientStartAt = millis() + reconnectDelayMs;
     Serial.printf("[mqtt] reconnect backoff=%lu ms\n", static_cast<unsigned long>(reconnectDelayMs));
     reconnectDelayMs = reconnectDelayMs >= 30000 ? 60000 : reconnectDelayMs * 2;
@@ -1321,8 +1409,7 @@ void wifiMqttUpdate() {
       true) {
 #endif
     const bool started = startClient();
-    Serial.printf("[mqtt] start attempt -> %d (%s:%u)\n", started ? 1 : 0,
-                  config.host, static_cast<unsigned>(config.port));
+    Serial.printf("[mqtt] start attempt -> %d\n", started ? 1 : 0);
     if (started) {
 #if MIMIVENT_TRANSPORT_TARGET == MIMIVENT_TRANSPORT_REMOTE
       nextClientStartAt = 0;
@@ -1366,13 +1453,15 @@ void wifiMqttUpdate() {
   }
   lastStateCheckAt = now;
   ControlApiRequest request;request.method = "GET";request.path = "/api/status";
-  const auto status = controlApiDispatch(request);
+  auto status = controlApiDispatch(request);
   if(status.statusCode!=200) {
     if (snapshotRequested) stateSnapshotRequested.store(true);
     xSemaphoreGive(statePublishMutex);
     return;
   }
   cJSON* root=cJSON_ParseWithLength(status.body.c_str(),status.body.length());
+  // cJSON 已复制字段，后续鉴权与封装不再依赖原始状态文本。
+  { String released(std::move(status.body)); }
   uint32_t fingerprint = 0;
   if(!root||!cJSON_IsObject(root)||!calculateStateFingerprint(root, &fingerprint)){
     if(root)cJSON_Delete(root);
@@ -1389,7 +1478,7 @@ void wifiMqttUpdate() {
     cJSON_Delete(root);
     if (publishText(stateTopic, pendingStatePayload.c_str(), 1, true)) {
       statePublishGate.recordSuccess();
-      pendingStatePayload = String();
+      { String released(std::move(pendingStatePayload)); }
       lastPublishAt = now;
     } else {
       statePublishGate.recordRetryFailure(now, true);
@@ -1403,12 +1492,13 @@ void wifiMqttUpdate() {
     return;
   }
 
+  // 已排除原样重试，先释放旧信封，再分配鉴权字段和新载荷。
+  { String released(std::move(pendingStatePayload)); }
   // Gateway 用绑定 token 的哈希签发/续期只读缓存授权；绝不把明文 token 放入状态。
   if (!wifiBindingAddAuthTokens(root)) {
     cJSON_Delete(root);
     ++enqueueFailures;
     statePublishGate.recordRetryFailure(now, false);
-    pendingStatePayload = String();
     Serial.println("[mqtt] state auth snapshot failed");
     xSemaphoreGive(statePublishMutex);
     return;
@@ -1433,7 +1523,6 @@ void wifiMqttUpdate() {
     cJSON_Delete(root);
     ++enqueueFailures;
     statePublishGate.recordRetryFailure(now, false);
-    pendingStatePayload = String();
     Serial.println("[mqtt] state envelope allocation failed");
     xSemaphoreGive(statePublishMutex);
     return;
@@ -1443,7 +1532,6 @@ void wifiMqttUpdate() {
     cJSON_Delete(root);
     ++enqueueFailures;
     statePublishGate.recordRetryFailure(now, false);
-    pendingStatePayload = String();
     Serial.println("[mqtt] state envelope allocation failed");
     xSemaphoreGive(statePublishMutex);
     return;
@@ -1454,24 +1542,22 @@ void wifiMqttUpdate() {
   if(payload){
     const size_t payloadLength = strlen(payload);
     if (payloadLength <= kMaxMessage) {
-      pendingStatePayload = payload;
-      if (publishText(stateTopic, pendingStatePayload.c_str(), 1, true)) {
+      if (publishText(stateTopic, payload, 1, true)) {
         statePublishGate.recordSuccess();
-        pendingStatePayload = String();
         lastPublishAt = now;
       } else {
-        statePublishGate.recordRetryFailure(now, true);
+        // 只有入队失败才需要缓存。复制失败时禁止用空载荷覆盖 retained 状态。
+        pendingStatePayload = payload;
+        statePublishGate.recordRetryFailure(now, pendingStatePayload.length() == payloadLength);
       }
     } else {
       statePublishGate.recordRetryFailure(now, false);
-      pendingStatePayload = String();
       ++enqueueFailures;
       Serial.printf("[mqtt] state message exceeds %u bytes\n", static_cast<unsigned>(kMaxMessage));
     }
     cJSON_free(payload);
   }else {
     statePublishGate.recordRetryFailure(now, false);
-    pendingStatePayload = String();
     ++enqueueFailures;
   }
   xSemaphoreGive(statePublishMutex);

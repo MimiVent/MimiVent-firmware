@@ -9,7 +9,7 @@ class ResultQueryPolicyTest(unittest.TestCase):
     def test_history_query_does_not_acquire_lease(self):
         source = (ROOT / 'WifiMqttTransport.cpp').read_text()
         start = source.index('void handleQuery(')
-        end = source.index('String freshnessProof(', start)
+        end = source.index('bool freshnessProof(', start)
         handler = source[start:end]
         self.assertIn('request.method = "GET"', handler)
         self.assertIn('wifiBindingAuthorize(token, millis())', handler)

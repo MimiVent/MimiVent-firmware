@@ -2,6 +2,7 @@
 
 #if MIMIVENT_ENABLE_WIFI && MIMIVENT_WIFI_READ_CONTROL
 #include "ControlApi.h"
+#include "ControlForm.h"
 #include "OtaManager.h"
 #include "WifiBindingStore.h"
 #include "WifiControlLease.h"
@@ -14,8 +15,8 @@
 #include <mbedtls/sha256.h>
 #include <memory>
 #include <new>
+#include <utility>
 #include <cstring>
-#include <strings.h>
 
 namespace {
 SemaphoreHandle_t commandMutex = nullptr;
@@ -38,13 +39,8 @@ bool rateAllowed(const char* id,uint32_t now){
  strcpy(selected->id,id);selected->used=true;selected->at=now;portEXIT_CRITICAL(&rateMux);return true;
 }
 
-struct WriteRecord {
- char id[37]; char token[33]; char path[16]; uint16_t code; uint32_t at; uint32_t createdAtUtc; bool used; uint8_t boot;
- uint8_t bodyHash[32]; bool hasBodyHash;
-};
 constexpr size_t kWriteCapacity=32;
 constexpr uint32_t kWriteRetentionMs=600000UL;
-WriteRecord writes[kWriteCapacity]{};
 struct PersistRecord {
  uint8_t id[16]; uint8_t token[16]; char path[16]; uint16_t code; uint8_t used;
  uint8_t bodyHash[32]; uint8_t hasBodyHash; uint32_t createdAtUtc;
@@ -68,12 +64,19 @@ static_assert(sizeof(PersistRecord)==sizeof(PreviousPersistRecord)+sizeof(uint32
               "request UTC timestamp layout changed; old slots require migration");
 nvs_handle_t persistHandle=0;
 bool persistOpen=false,persistLoaded=false;
+// 内存与磁盘共用同一份紧凑记录。启动时间只在本次运行有效，不写入旧版文件。
+PersistSlot writeSlot{};
+auto& writes=writeSlot.items;
+struct WriteRuntime { uint32_t at; bool currentBoot; };
+WriteRuntime writeRuntime[kWriteCapacity]{};
+bool needsBackfill=false;
 uint32_t persistSeq=0;
 uint32_t trustedUtcNow(){
  const time_t now=time(nullptr);
  return now>1700000000?static_cast<uint32_t>(now):0;
 }
-bool writeExpired(const WriteRecord& record,uint32_t nowMs,uint32_t nowUtc){
+bool writeExpired(size_t index,uint32_t nowMs,uint32_t nowUtc){
+ const auto& record=writes[index];
  if(!record.used)return false;
  if(record.createdAtUtc&&nowUtc){
   const uint32_t age=uint32_t(nowUtc-record.createdAtUtc);
@@ -84,7 +87,7 @@ bool writeExpired(const WriteRecord& record,uint32_t nowMs,uint32_t nowUtc){
  // Without trustworthy wall time, retain the existing conservative startup
  // grace period. It can restart after another reboot, but will not deadlock
  // control indefinitely while the time source is unavailable.
- return uint32_t(nowMs-record.at)>kWriteRetentionMs;
+ return uint32_t(nowMs-writeRuntime[index].at)>kWriteRetentionMs;
 }
 bool packId(const char* text,uint8_t* out,bool uuid){
  const size_t length=uuid?36:32;
@@ -97,14 +100,6 @@ bool packId(const char* text,uint8_t* out,bool uuid){
   out[digit/2]|=static_cast<uint8_t>(n<<(digit%2?0:4));++digit;
  }
  return digit==32;
-}
-void unpackId(const uint8_t* packed,char* out,bool uuid){
- const char* hex="0123456789abcdef";size_t position=0;
- for(size_t i=0;i<32;++i){
-  if(uuid&&(i==8||i==12||i==16||i==20))out[position++]='-';
-  out[position++]=hex[(packed[i/2]>>(i%2?0:4))&15];
- }
- out[position]='\0';
 }
 template<typename T> uint32_t checksumOf(const T& slot){
  const uint8_t* p=reinterpret_cast<const uint8_t*>(&slot);uint32_t hash=2166136261u;
@@ -172,69 +167,59 @@ bool readSlot(const char* key,PersistSlot& slot){
 // 临时缓冲只在恢复期间存在，避免常驻占用通信所需堆内存。
 void loadWrites(){
  if(persistLoaded)return;
+ // 只在恢复时申请一个比较槽，不能因分配失败把未知历史当成空记录。
+ std::unique_ptr<PersistSlot> other(new(std::nothrow) PersistSlot{});
+ if(!other){Serial.println("[wifi-write] load skipped: low heap");return;}
  persistOpen=nvs_open("mv-p4req",NVS_READWRITE,&persistHandle)==ESP_OK;
- std::unique_ptr<PersistSlot> aStorage(new(std::nothrow) PersistSlot{}),bStorage(new(std::nothrow) PersistSlot{});
- if(!aStorage||!bStorage){
-  // 恢复未完成时禁止控制写入，由启动流程重试，不能覆盖尚未恢复的记录。
-  Serial.println("[wifi-write] load skipped: low heap");
-  return;
- }
- PersistSlot& a=*aStorage;PersistSlot& b=*bStorage;
- const bool hasA=readSlot("req-a",a),hasB=readSlot("req-b",b);
- const PersistSlot* chosen=nullptr;
- if(hasA&&hasB)chosen=a.seq>=b.seq?&a:&b;else if(hasA)chosen=&a;else if(hasB)chosen=&b;
- persistLoaded=true;
- if(!chosen)return;
- persistSeq=chosen->seq;
+ const bool hasA=readSlot("req-a",writeSlot),hasB=readSlot("req-b",*other);
+ if(hasB&&(!hasA||other->seq>writeSlot.seq))writeSlot=*other;
+ else if(!hasA)memset(&writeSlot,0,sizeof(writeSlot));
+ persistSeq=writeSlot.seq;
  const uint32_t now=millis();
+ needsBackfill=false;
+ size_t restored=0;
  for(size_t i=0;i<kWriteCapacity;++i){
-  const auto& p=chosen->items[i];if(!p.used)continue;
-  WriteRecord& w=writes[i];memset(&w,0,sizeof(w));
-  unpackId(p.id,w.id,true);unpackId(p.token,w.token,false);
-  strncpy(w.path,p.path,sizeof(w.path)-1);w.code=p.code;w.used=true;w.at=now;w.boot=0;
-  w.createdAtUtc=p.createdAtUtc;
-  memcpy(w.bodyHash,p.bodyHash,sizeof(w.bodyHash));w.hasBodyHash=p.hasBodyHash==1;
+  writeRuntime[i]={now,false};
+  if(!writes[i].used)continue;
+  writes[i].path[sizeof(writes[i].path)-1]='\0';
+  if(!writes[i].createdAtUtc)needsBackfill=true;
+  ++restored;
  }
- size_t restored=0;for(const auto& record:writes)if(record.used)++restored;
+ persistLoaded=true;
  Serial.printf("[wifi-write] restored %u request records seq=%lu\n",
                static_cast<unsigned>(restored),static_cast<unsigned long>(persistSeq));
+}
+// 逐块比对写入内容，避免额外的整槽堆分配，也不让回读失败破坏内存记录。
+bool verifyWrites(const char* path){
+ File file=SPIFFS.open(path,FILE_READ);
+ if(!file||file.size()!=sizeof(writeSlot))return false;
+ const auto* bytes=reinterpret_cast<const uint8_t*>(&writeSlot);
+ uint8_t chunk[128];
+ for(size_t at=0;at<sizeof(writeSlot);at+=sizeof(chunk)){
+  const size_t left=sizeof(writeSlot)-at;
+  const size_t n=left<sizeof(chunk)?left:sizeof(chunk);
+  if(file.read(chunk,n)!=n||memcmp(chunk,bytes+at,n))return false;
+ }
+ return true;
 }
 bool saveWrites(){
  // 恢复失败时不能覆盖未知历史；等待启动流程重试恢复。
  if(!persistLoaded)return false;
- std::unique_ptr<PersistSlot> storage(new(std::nothrow) PersistSlot{});
- if(!storage){
-  Serial.println("[wifi-write] persist buffer allocation failed");
-  return false;
- }
- PersistSlot& slot=*storage;
- memset(&slot,0,sizeof(slot));
+ PersistSlot& slot=writeSlot;
  slot.seq=persistSeq+1;
- for(size_t i=0;i<kWriteCapacity;++i){
-  const auto& w=writes[i];if(!w.used)continue;
-  auto& p=slot.items[i];
-  if(!packId(w.id,p.id,true)||!packId(w.token,p.token,false)){
-   Serial.printf("[wifi-write] persist invalid record index=%u idLength=%u tokenLength=%u\n",unsigned(i),unsigned(strnlen(w.id,sizeof(w.id))),unsigned(strnlen(w.token,sizeof(w.token))));
-   return false;
-  }
-  strncpy(p.path,w.path,sizeof(p.path)-1);p.code=w.code;p.used=1;
-  memcpy(p.bodyHash,w.bodyHash,sizeof(p.bodyHash));p.hasBodyHash=w.hasBodyHash?1:0;
-  p.createdAtUtc=w.createdAtUtc;
- }
+ slot.checksum=0;
  slot.checksum=checksumOf(slot);
  // 与统计快照使用不同文件名；只覆盖非当前槽，断电时保留上一份完整记录。
- const char* key=(slot.seq&1)?"req-b":"req-a";
  const char* path=(slot.seq&1)?"/wifi-requests-b.bin":"/wifi-requests-a.bin";
  File file=SPIFFS.open(path,FILE_WRITE);
  if(!file){Serial.println("[wifi-write] request file open failed");return false;}
  const bool written=file.write(reinterpret_cast<const uint8_t*>(&slot),sizeof(slot))==sizeof(slot);
  file.flush();file.close();
- const uint32_t expectedSeq=slot.seq;
- if(!written||!readSlot(key,slot)||slot.seq!=expectedSeq){
+ if(!written||!verifyWrites(path)){
   Serial.println("[wifi-write] request file write/verify failed");
   return false;
  }
- persistSeq=expectedSeq;
+ persistSeq=slot.seq;
  // 仅在文件写入并读回验证后迁移，保留设备身份、绑定及 MQTT 配置。
  if(persistOpen){
   nvs_erase_key(persistHandle,"req-a");nvs_erase_key(persistHandle,"req-b");nvs_commit(persistHandle);
@@ -243,27 +228,15 @@ bool saveWrites(){
  return true;
 }
 bool backfillMissingWriteTimes(uint32_t nowUtc){
- if(!nowUtc)return true;
+ if(!needsBackfill||!nowUtc)return true;
  bool changed=false;bool updated[kWriteCapacity]{};
  for(size_t i=0;i<kWriteCapacity;++i)if(writes[i].used&&!writes[i].createdAtUtc){
   writes[i].createdAtUtc=nowUtc;updated[i]=true;changed=true;
  }
- if(!changed)return true;
- if(saveWrites())return true;
+ if(!changed||saveWrites()){needsBackfill=false;return true;}
  for(size_t i=0;i<kWriteCapacity;++i)if(updated[i])writes[i].createdAtUtc=0;
  Serial.println("[wifi-write] legacy timestamp migration failed");
  return false;
-}
-
-String formValue(const String& body,const char* key){
- const String prefix=String(key)+"=";int start=0;
- while(start<(int)body.length()){
-  const int end=body.indexOf('&',start);
-  const String item=end<0?body.substring(start):body.substring(start,end);
-  if(item.startsWith(prefix))return item.substring(prefix.length());
-  if(end<0)break;start=end+1;
- }
- return String();
 }
 
 bool uuidValid(const char* s){
@@ -274,13 +247,16 @@ bool uuidValid(const char* s){
 }
 
 int findWrite(const char* id,const char* token){
- for(size_t i=0;i<kWriteCapacity;++i)if(writes[i].used&&!strcasecmp(writes[i].id,id)&&!strcasecmp(writes[i].token,token))return i;
+ uint8_t packedId[16],service[16];
+ if(!packId(id,packedId,true)||!packId(token,service,false))return -1;
+ for(size_t i=0;i<kWriteCapacity;++i)
+  if(writes[i].used&&!memcmp(writes[i].id,packedId,16)&&!memcmp(writes[i].token,service,16))return i;
  return -1;
 }
-const char* writeConflict(const WriteRecord& record,const char* path,const uint8_t* digest){
+const char* writeConflict(const PersistRecord& record,const char* path,const uint8_t* digest){
  if(strcmp(record.path,path))return "REQUEST_ID_CONFLICT";
  // 旧记录没有摘要，只能查询历史结果，不能把任意参数复用误报成成功。
- if(!record.hasBodyHash)return "REQUEST_BODY_UNKNOWN";
+ if(record.hasBodyHash!=1)return "REQUEST_BODY_UNKNOWN";
  return memcmp(record.bodyHash,digest,32)?"REQUEST_ID_CONFLICT":nullptr;
 }
 int beginWrite(const char* id,const char* token,const char* path,const uint8_t* digest,uint32_t now){
@@ -295,24 +271,27 @@ int beginWrite(const char* id,const char* token,const char* path,const uint8_t* 
   // 恢复记录仍可能对应 App 保存的待确认请求；重启后至少保留完整去重窗口，
   // 不因 boot=0 就立即覆盖，避免已执行命令被相同 requestId 再次执行。
   for(size_t i=0;i<kWriteCapacity;++i)
-   if(!writes[i].boot&&writeExpired(writes[i],now,nowUtc)){slot=i;break;}
+   if(!writeRuntime[i].currentBoot&&writeExpired(i,now,nowUtc)){slot=i;break;}
  }
  if(slot<0){
-  for(size_t i=0;i<kWriteCapacity;++i)if(writeExpired(writes[i],now,nowUtc)){slot=i;break;}
+  for(size_t i=0;i<kWriteCapacity;++i)if(writeExpired(i,now,nowUtc)){slot=i;break;}
  }
  // 终态也可能丢失 ACK，不能在保护期内提前淘汰；否则同编号重试会重复执行。
  if(slot<0)return -2;
- const WriteRecord previous=writes[slot];
- WriteRecord& w=writes[slot];memset(&w,0,sizeof(w));
- strncpy(w.id,id,sizeof(w.id)-1);strncpy(w.token,token,sizeof(w.token)-1);
- strncpy(w.path,path,sizeof(w.path)-1);w.code=0;w.at=now;w.createdAtUtc=nowUtc;w.used=true;w.boot=1;
- memcpy(w.bodyHash,digest,sizeof(w.bodyHash));w.hasBodyHash=true;
+ PersistRecord next{};
+ if(!packId(id,next.id,true)||!packId(token,next.token,false))return -1;
+ strncpy(next.path,path,sizeof(next.path)-1);next.createdAtUtc=nowUtc;next.used=1;
+ memcpy(next.bodyHash,digest,sizeof(next.bodyHash));next.hasBodyHash=1;
+ const auto previous=writes[slot];
+ writes[slot]=next;
  if(!saveWrites()){writes[slot]=previous;return -1;}
+ writeRuntime[slot]={now,true};
+ if(!nowUtc)needsBackfill=true;
  return slot;
 }
-void completeWrite(int slot,uint16_t code,const char* body){
- if(slot<0||slot>=kWriteCapacity)return;
- writes[slot].code=code;writes[slot].boot=1;
+void completeWrite(int slot,uint16_t code){
+ if(slot<0||size_t(slot)>=kWriteCapacity)return;
+ writes[slot].code=code;
  saveWrites();
 }
 }
@@ -343,7 +322,7 @@ void wifiControlServiceUpdate() {
     static bool backfillFailed = false;
     if ((!backfillFailed || uint32_t(now - lastBackfillAttempt) >= 5000UL) &&
         commandMutex && xSemaphoreTake(commandMutex, 0) == pdTRUE) {
-      if (backfillMissingWriteTimes(trustedUtcNow())) {
+      if (!needsBackfill || backfillMissingWriteTimes(trustedUtcNow())) {
         backfillFailed = false;
       } else {
         backfillFailed = true;
@@ -356,7 +335,10 @@ void wifiControlServiceUpdate() {
   static uint32_t lastRestoreAttempt = 0;
   if (uint32_t(now - lastRestoreAttempt) < 5000UL) return;
   lastRestoreAttempt = now;
-  loadWrites();
+  if (commandMutex && xSemaphoreTake(commandMutex, 0) == pdTRUE) {
+    loadWrites();
+    xSemaphoreGive(commandMutex);
+  }
 }
 
 bool wifiControlServiceCommand(const char* token,const char* requestId,const char* path,const char* body,uint32_t issuedAtMs,uint16_t* statusCode,String* responseBody){
@@ -366,6 +348,7 @@ bool wifiControlServiceCommand(const char* token,const char* requestId,const cha
   return false;
  }
  CommandGuard commandGuard;if(!commandGuard.valid)return false;
+ if(!persistLoaded){*statusCode=503;*responseBody="{\"error\":\"DEDUP_UNAVAILABLE\"}";return true;}
  const uint32_t now=millis();
  const auto auth=wifiBindingAuthorize(token,now);
  if(!auth.valid||auth.pending){*statusCode=401;*responseBody="{\"error\":\"BINDING_INVALID\"}";return true;}
@@ -381,7 +364,7 @@ bool wifiControlServiceCommand(const char* token,const char* requestId,const cha
  if(existing>=0){
   const char* conflict=writeConflict(writes[existing],path,digest);
   if(conflict){*statusCode=409;*responseBody=String("{\"error\":\"")+conflict+"\"}";return true;}
-  if(writes[existing].code==0){*statusCode=409;*responseBody=writes[existing].boot?"{\"error\":\"REQUEST_IN_PROGRESS\"}":"{\"error\":\"REQUEST_UNKNOWN\"}";return true;}
+  if(writes[existing].code==0){*statusCode=409;*responseBody=writeRuntime[existing].currentBoot?"{\"error\":\"REQUEST_IN_PROGRESS\"}":"{\"error\":\"REQUEST_UNKNOWN\"}";return true;}
   if(writes[existing].code<400){*statusCode=200;*responseBody="{\"ok\":true,\"duplicate\":true}";return true;}
   *statusCode=writes[existing].code;*responseBody="{\"error\":\"DUPLICATE\"}";return true;
  }
@@ -397,16 +380,17 @@ bool wifiControlServiceCommand(const char* token,const char* requestId,const cha
  if(pendingSlot==-2){*statusCode=429;*responseBody="{\"error\":\"DEDUP_WINDOW_FULL\"}";return true;}
  if(pendingSlot<0){*statusCode=503;*responseBody="{\"error\":\"DEDUP_UNAVAILABLE\"}";return true;}
  if(leaseReleasePath){
-  if(strcmp(body,"action=release")){completeWrite(pendingSlot,400,"{\"error\":\"INVALID_LEASE_ACTION\"}");*statusCode=400;*responseBody="{\"error\":\"INVALID_LEASE_ACTION\"}";return true;}
+  if(strcmp(body,"action=release")){completeWrite(pendingSlot,400);*statusCode=400;*responseBody="{\"error\":\"INVALID_LEASE_ACTION\"}";return true;}
   wifiControlLeaseRelease(auth.tokenId);
-  completeWrite(pendingSlot,200,"{\"released\":true}");
+  completeWrite(pendingSlot,200);
   *statusCode=200;*responseBody="{\"released\":true}";return true;
  }
  ControlApiRequest request;request.method="POST";request.path=path;request.body=body;
- const String bodyText(body);
+ const String& bodyText=request.body;
+ if(bodyText.length()!=strlen(body)){completeWrite(pendingSlot,503);*statusCode=503;*responseBody="{\"error\":\"RESOURCE_BUSY\"}";return true;}
  const String profile=formValue(bodyText,"profile");
  if(profile.length()&&!settingsStoreParseProfile(profile,&request.profile)){
-  completeWrite(pendingSlot,400,"{\"error\":\"INVALID_PROFILE\"}");*statusCode=400;*responseBody="{\"error\":\"INVALID_PROFILE\"}";return true;
+  completeWrite(pendingSlot,400);*statusCode=400;*responseBody="{\"error\":\"INVALID_PROFILE\"}";return true;
  }
  request.hasDeadline=true;request.issuedAtMs=issuedAtMs;request.maxAgeMs=3000;
  request.mode=formValue(bodyText,"mode");request.stage=formValue(bodyText,"stage");
@@ -423,11 +407,11 @@ bool wifiControlServiceCommand(const char* token,const char* requestId,const cha
   const String activityTriggers=formValue(bodyText,"activityMinTriggers");
   const bool activityValid=(activityDuration.length()==0||controlApiParseTimeValue(activityDuration,false,&request.settings.activityMinDurationMs))&&
    (activityTriggers.length()==0||controlApiParseActivityTriggerCount(activityTriggers,&request.settings.activityMinTriggers));
-  if(!valid||!activityValid){completeWrite(pendingSlot,400,"{\"error\":\"INVALID_SETTINGS\"}");*statusCode=400;*responseBody="{\"error\":\"INVALID_SETTINGS\"}";return true;}
+  if(!valid||!activityValid){completeWrite(pendingSlot,400);*statusCode=400;*responseBody="{\"error\":\"INVALID_SETTINGS\"}";return true;}
  }
- const auto result=controlApiDispatch(request);
- completeWrite(pendingSlot,result.statusCode,result.body.c_str());
- *statusCode=result.statusCode;*responseBody=result.body;
+ auto result=controlApiDispatch(request);
+ completeWrite(pendingSlot,result.statusCode);
+ *statusCode=result.statusCode;*responseBody=std::move(result.body);
  return true;
 }
 #endif

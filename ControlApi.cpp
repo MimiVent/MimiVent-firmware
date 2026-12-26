@@ -1,5 +1,6 @@
 // 统一维护设备业务规则，传输层只负责解析请求和发送响应。
 #include "ControlApi.h"
+#include "ControlForm.h"
 #include "WifiCapabilities.h"
 
 #include <cstdio>
@@ -61,19 +62,6 @@ bool parseUnsignedParameter(const String& value, unsigned long* parsed) {
   if (end == value.c_str() || *end != '\0') return false;
   *parsed = result;
   return true;
-}
-
-String formValue(const String& body, const char* key) {
-  const String prefix = String(key) + "=";
-  int start = 0;
-  while (start < body.length()) {
-    const int end = body.indexOf('&', start);
-    const String item = end < 0 ? body.substring(start) : body.substring(start, end);
-    if (item.startsWith(prefix)) return item.substring(prefix.length());
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return String();
 }
 
 ControlApiResponse statusResponse(TimingProfile viewProfile) {

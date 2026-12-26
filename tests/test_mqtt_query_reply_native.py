@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class QueryReplySenderTest(unittest.TestCase):
     def test_enqueue_runs_without_query_lock_and_preserves_callback_state(self):
         source = (ROOT / 'WifiMqttTransport.cpp').read_text()
-        sender = source[source.index('void updateQueryReply() {'):source.index('void handleQuery(', source.index('void updateQueryReply() {'))]
+        start = source.index('void updateQueryReply() {')
+        sender = source[start:source.index('\n}', start) + 2]
         harness = r'''
 #include <cassert>
 #include <atomic>
@@ -19,9 +20,12 @@ class QueryReplySenderTest(unittest.TestCase):
 #include <cstring>
 #include <cstdio>
 #include <string>
-using String=std::string;
-struct Body:std::string { using std::string::operator=;
- String substring(size_t a,size_t b){return substr(a,b-a);} } pendingQueryBody;
+bool failSlice=false;
+struct String:std::string {
+ using std::string::operator=;
+ String substring(size_t a,size_t b){String out;if(!failSlice)out=substr(a,b-a);return out;}
+ size_t length()const{return size();}
+} pendingQueryBody;
 constexpr int pdTRUE=1; int mutexObject;void* queryReplyMutex=&mutexObject;
 bool locked=false;uint32_t nowMs=100;
 int xSemaphoreTake(void*,int){if(locked)return 0;locked=true;return pdTRUE;}
@@ -34,7 +38,7 @@ bool pendingQueryReply=true,pendingQueryAwaitingAck=false;
 uint32_t pendingQueryStartedAt=0,pendingQueryLastActionAt=0;
 uint16_t pendingQueryChunkIndex=0,pendingQueryChunkCount=1,pendingQueryStatus=200;
 unsigned pendingQueryAckRetries=0,pendingQueryPublishFailures=0;
-size_t pendingQueryOffsets[2]={0,7};char pendingQueryId[37]="old-query";
+size_t pendingQueryOffsets[3]={0,7,0};char pendingQueryId[37]="old-query";
 std::atomic<int32_t> acknowledgedQueryChunk{-1};
 void resetPendingQueryReply(){pendingQueryReply=false;pendingQueryAwaitingAck=false;acknowledgedQueryChunk=-1;}
 #define strlcpy test_strlcpy
@@ -60,6 +64,19 @@ int main(){
  assert(!strcmp(pendingQueryId,"new-query")&&pendingQueryPublishFailures==7);
  prepare(3);updateQueryReply();assert(!locked&&!pendingQueryAwaitingAck&&pendingQueryPublishFailures==1);
  nowMs+=20;mode=0;updateQueryReply();assert(!locked&&pendingQueryAwaitingAck&&pendingQueryPublishFailures==0);
+ // 已确认首片；模拟末片切片失败、入队失败、丢 ACK 重发，再确认。
+ prepare(3);pendingQueryBody=std::string(768,'a')+"payload";
+ pendingQueryChunkCount=2;pendingQueryOffsets[1]=768;pendingQueryOffsets[2]=775;
+ pendingQueryAwaitingAck=true;acknowledgedQueryChunk=0;
+ const int prior=calls;failSlice=true;updateQueryReply();
+ assert(!locked&&calls==prior&&pendingQueryBody.size()==775&&!pendingQueryAwaitingAck);
+ assert(pendingQueryChunkIndex==1&&pendingQueryOffsets[1]==768);
+ failSlice=false;nowMs+=20;updateQueryReply();
+ assert(!locked&&!pendingQueryAwaitingAck&&pendingQueryBody=="payload");
+ assert(pendingQueryOffsets[1]==0&&pendingQueryOffsets[2]==7);
+ mode=0;nowMs+=20;updateQueryReply();assert(pendingQueryAwaitingAck);
+ nowMs+=1200;updateQueryReply();assert(pendingQueryAckRetries==1&&calls==prior+3);
+ acknowledgedQueryChunk=1;updateQueryReply();assert(!locked&&!pendingQueryReply);
 }
 '''
         compiler = shutil.which('clang++') or shutil.which('c++')
@@ -71,3 +88,50 @@ int main(){
             subprocess.run([compiler, '-std=c++17', '-fsanitize=address,undefined',
                             str(root / 'test.cpp'), '-o', str(root / 'test')], check=True)
             subprocess.run([str(root / 'test')], check=True)
+
+    def test_remote_releases_large_reply_buffers(self):
+        mqtt = (ROOT / 'WifiMqttTransport.cpp').read_text()
+        ble = (ROOT / 'BluetoothManager.cpp').read_text()
+        reset = mqtt[mqtt.index('void resetPendingQueryReply() {'):mqtt.index('bool publishQueryReply(')]
+        clear = ble[ble.index('void clearQueuedResponse() {'):ble.index('void queueResponse(')]
+        harness = r'''
+#include <cassert>
+#include <atomic>
+#include <utility>
+#define MIMIVENT_TRANSPORT_TARGET 2
+#define MIMIVENT_TRANSPORT_REMOTE 2
+// 模拟 ESP32 String 赋空保留容量，移动构造转交堆所有权。
+struct String {
+  unsigned size=0, capacity=0;
+  String()=default;
+  String(String&& from):size(std::exchange(from.size,0)),capacity(std::exchange(from.capacity,0)){}
+  void operator=(const char*){size=0;}
+  void operator=(String&&){size=0;}
+  unsigned length()const{return size;}
+} queuedResponse,pendingQueryBody;
+bool clientConnected=true,responseBufferReserved=true;
+char pendingQueryId[37]="id";
+unsigned pendingQueryChunkIndex=1,pendingQueryChunkCount=4,pendingQueryPublishFailures=2,pendingQueryAckRetries=3;
+bool pendingQueryReply=true,pendingQueryAwaitingAck=true;
+std::atomic<int> acknowledgedQueryChunk{0};
+''' + reset + clear + r'''
+int main(){
+  pendingQueryBody.size=pendingQueryBody.capacity=8192;
+  resetPendingQueryReply();
+  assert(!pendingQueryBody.capacity&&!pendingQueryReply&&!pendingQueryAwaitingAck);
+  queuedResponse.size=600;queuedResponse.capacity=1280;
+  clearQueuedResponse();
+  assert(!queuedResponse.size&&queuedResponse.capacity==1280&&responseBufferReserved);
+  queuedResponse.size=queuedResponse.capacity=4096;
+  clearQueuedResponse();
+  assert(!queuedResponse.capacity&&!responseBufferReserved);
+  clientConnected=false;queuedResponse.capacity=1280;
+  clearQueuedResponse();
+  assert(!queuedResponse.capacity);
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'buffers'
+            subprocess.run(['c++', '-std=c++17', '-x', 'c++', '-', '-o', str(binary)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
