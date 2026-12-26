@@ -97,10 +97,13 @@ constexpr size_t kQueryChunkBytes = 1280;
 constexpr size_t kQueryEncodedDataBudget = kMaxMessage - 192;
 #endif
 constexpr uint32_t kQueryChunkPacingMs = 20;
+constexpr uint32_t kQueryPublishRetryDelayMs = 150;
 constexpr size_t kMaxQueryResponseBytes = 8192;
 constexpr size_t kMaxQueryChunks = 72;
 constexpr uint32_t kQueryReplyTimeoutMs = 30000;
-constexpr uint32_t kQueryAckTimeoutMs = 1200;
+// ESP-IDF MQTT 后台任务默认 poll_read 周期可达 1 秒；1200ms 极易把正常回执误判为丢包。
+constexpr uint32_t kQueryAckTimeoutMs = 4000;
+constexpr uint16_t kMaxQueryPublishFailures = 30;
 constexpr uint32_t kTimeReplyTimeoutMs = 2000;
 uint8_t freshnessKey[32]{};
 bool freshnessKeyInitialized = false;
@@ -830,8 +833,11 @@ void updateQueryReply() {
     ++pendingQueryAckRetries;
     pendingQueryAwaitingAck = false;
   }
+  const uint32_t requiredDelay = pendingQueryPublishFailures > 0
+      ? kQueryPublishRetryDelayMs
+      : kQueryChunkPacingMs;
   if (!pendingQueryAwaitingAck &&
-      uint32_t(now - pendingQueryLastActionAt) >= kQueryChunkPacingMs) {
+      uint32_t(now - pendingQueryLastActionAt) >= requiredDelay) {
     const size_t begin = pendingQueryOffsets[pendingQueryChunkIndex];
     const size_t end = pendingQueryOffsets[pendingQueryChunkIndex + 1];
     String part = pendingQueryBody.substring(begin, end);
@@ -864,7 +870,7 @@ void updateQueryReply() {
         pendingQueryPublishFailures = 0;
       } else {
         pendingQueryAwaitingAck = false;
-        if (++pendingQueryPublishFailures >= 30) {
+        if (++pendingQueryPublishFailures >= kMaxQueryPublishFailures) {
           Serial.printf("[mqtt] query chunk enqueue failed id=%s chunk=%u\n", pendingQueryId,
                         static_cast<unsigned>(pendingQueryChunkIndex));
           resetPendingQueryReply();

@@ -1,5 +1,11 @@
 # 更新记录
 
+## MimiVent 固件 v0.7.4
+
+- 放宽 MQTT 查询分片回执等待窗口（`kQueryAckTimeoutMs` 1200 ms → 4000 ms），消除 ESP-IDF MQTT 任务约 1 秒轮询延迟造成的虚假重发与静默中断（Gateway 30 秒 `DEVICE_QUERY_TIMEOUT`）。
+- 区分正常分片间隔与 outbox 满退避重试：`kQueryChunkPacingMs` 保持 20 ms，入队失败改为 `kQueryPublishRetryDelayMs = 150 ms`（最多 30 次、约 4.5 秒等待窗口），减少状态心跳与查询分片并发时的入队失败丢弃。
+- 含 v0.7.3 的 BLE 请求忙补发 `503 {"error":"busy"}` 与断链清理修复；三目标 `ble` / `nas` / `remote` 同步构建并通过签名 `.mvota` v2 校验。
+
 ## MimiVent 固件 v0.7.2
 
 - BLE 与 NAS 发布候选包含活动确认、统计时钟及跨日处理修复，并改进 NAS 授权清除后的 MQTT 状态和状态上报重试。

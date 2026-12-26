@@ -1,8 +1,8 @@
 # MimiVent
 
-> 2026-12-13 发布基线：BLE、NAS、Remote 固件 v0.7.2 均已由维护者确认验收并发布，配套 Android v0.7.2+13 和 Gateway v0.2.1。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。历史 P3 记录保留当时的验证范围。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
+> 2026-12-26 发布基线：BLE、NAS、Remote 固件 `v0.7.4`，配套 Android `v0.7.4+15` 和 Gateway `v0.2.2`。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
 
-> 当前固件为 BLE / NAS / Remote `v0.7.2`，配套 App `v0.7.2+13` 和 NAS Gateway `v0.2.1`。最低 App 版本为 `v0.7.1`。
+> 当前固件为 BLE / NAS / Remote `v0.7.4`，配套 App `v0.7.4+15` 和 Gateway `v0.2.2`。最低 App 版本为 `v0.7.1`。
 
 > BLE、NAS 与 Remote 固件分别面向蓝牙、局域网和远程 MQTT TLS。Remote 已验证远程控制、统计查询、Broker 重启恢复及 BLE OTA；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。构建目标与范围见 [P1 说明](docs/three-target-p1.md)。
 
@@ -261,10 +261,10 @@ PIR 模块自身输出 HIGH 的保持时间由模块电位器控制；软件离�
 
 ## 版本与兼容性
 
-- 当前版本：固件 `v0.7.2`，配套 App `v0.7.2+13`、NAS Gateway `v0.2.1`；设备要求 App 至少为 `v0.7.1`，App 最低支持固件为 `v0.7.1`。三端均从各自上次正式发布版本递增，开发构建版本号不参与计算。
+- 当前版本：固件 `v0.7.4`，配套 App `v0.7.4+15`、Gateway `v0.2.2`；设备要求 App 至少为 `v0.7.1`，App 最低支持固件为 `v0.7.1`。三端均从各自上次正式发布版本递增，开发构建版本号不参与计算。
 - `FirmwareVersion.h` 是固件版本和最低 App 版本的来源。`v0.7.1` 引入单服务授权协议，旧版 App 不支持该协议；请先更新 App，再升级固件。
 - `v0.4.0` 引入 BLE v2、签名压缩/差分 OTA、续传、独立安装及 schema 4 统计；`v0.5.0` 增加 WiFi STA 配网与设备 HTTPS。本版移除设备 HTTPS，WiFi 控制、查询和校时改由 NAS/MQTT 提供。
-- 从 `v0.3.1` 旧分区及 BLE v1 首次迁移需 USB 烧录；NAS 固件配套 App `v0.7.2+13` 与 Gateway `v0.2.1`。Remote 已验证控制、统计及 BLE OTA；WiFi/路由器恢复耗时待补测，跨类型 OTA 尚未交付。
+- 从 `v0.3.1` 旧分区及 BLE v1 首次迁移需 USB 烧录；NAS 固件配套 App `v0.7.4+15` 与 Gateway `v0.2.2`。Remote 已验证控制、统计及 BLE OTA；WiFi/路由器恢复耗时待补测，跨类型 OTA 尚未交付。
 - 正式发布前同步本文件、`CHANGELOG.md` 和版本头文件，再创建提交及同名 tag；本地提交和 tag 不代表远程 Release 或安装包已上传。
 
 ## 后续扩展

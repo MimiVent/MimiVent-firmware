@@ -9,6 +9,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class QueryReplySenderTest(unittest.TestCase):
+    def test_query_ack_and_publish_retry_budgets(self):
+        source = (ROOT / 'WifiMqttTransport.cpp').read_text()
+        self.assertIn('constexpr uint32_t kQueryAckTimeoutMs = 4000;', source)
+        self.assertIn('constexpr uint32_t kQueryPublishRetryDelayMs = 150;', source)
+        self.assertIn('constexpr uint16_t kMaxQueryPublishFailures = 30;', source)
+
     def test_enqueue_runs_without_query_lock_and_preserves_callback_state(self):
         source = (ROOT / 'WifiMqttTransport.cpp').read_text()
         start = source.index('void updateQueryReply() {')
@@ -33,7 +39,8 @@ void xSemaphoreGive(void*){assert(locked);locked=false;}
 int pdMS_TO_TICKS(int x){return x;}
 uint32_t millis(){return nowMs;}
 struct Logger {template<class... T> void printf(const char*,T...){} } Serial;
-constexpr uint32_t kQueryReplyTimeoutMs=30000,kQueryAckTimeoutMs=1200,kQueryChunkPacingMs=20;
+constexpr uint32_t kQueryReplyTimeoutMs=30000,kQueryAckTimeoutMs=4000,kQueryChunkPacingMs=20,kQueryPublishRetryDelayMs=150;
+constexpr uint16_t kMaxQueryPublishFailures=30;
 bool pendingQueryReply=true,pendingQueryAwaitingAck=false;
 uint32_t pendingQueryStartedAt=0,pendingQueryLastActionAt=0;
 uint16_t pendingQueryChunkIndex=0,pendingQueryChunkCount=1,pendingQueryStatus=200;
@@ -63,7 +70,9 @@ int main(){
  prepare(2);updateQueryReply();assert(!locked&&pendingQueryReply&&!pendingQueryAwaitingAck);
  assert(!strcmp(pendingQueryId,"new-query")&&pendingQueryPublishFailures==7);
  prepare(3);updateQueryReply();assert(!locked&&!pendingQueryAwaitingAck&&pendingQueryPublishFailures==1);
- nowMs+=20;mode=0;updateQueryReply();assert(!locked&&pendingQueryAwaitingAck&&pendingQueryPublishFailures==0);
+ // 20ms 时仍在等待 150ms 退避，不急于消耗重试次数。
+ nowMs+=20;updateQueryReply();assert(!locked&&pendingQueryPublishFailures==1);
+ nowMs+=130;mode=0;updateQueryReply();assert(!locked&&pendingQueryAwaitingAck&&pendingQueryPublishFailures==0);
  // 已确认首片；模拟末片切片失败、入队失败、丢 ACK 重发，再确认。
  prepare(3);pendingQueryBody=std::string(768,'a')+"payload";
  pendingQueryChunkCount=2;pendingQueryOffsets[1]=768;pendingQueryOffsets[2]=775;
@@ -71,11 +80,11 @@ int main(){
  const int prior=calls;failSlice=true;updateQueryReply();
  assert(!locked&&calls==prior&&pendingQueryBody.size()==775&&!pendingQueryAwaitingAck);
  assert(pendingQueryChunkIndex==1&&pendingQueryOffsets[1]==768);
- failSlice=false;nowMs+=20;updateQueryReply();
+ failSlice=false;nowMs+=150;updateQueryReply();
  assert(!locked&&!pendingQueryAwaitingAck&&pendingQueryBody=="payload");
  assert(pendingQueryOffsets[1]==0&&pendingQueryOffsets[2]==7);
- mode=0;nowMs+=20;updateQueryReply();assert(pendingQueryAwaitingAck);
- nowMs+=1200;updateQueryReply();assert(pendingQueryAckRetries==1&&calls==prior+3);
+ mode=0;nowMs+=150;updateQueryReply();assert(pendingQueryAwaitingAck);
+ nowMs+=4000;updateQueryReply();assert(pendingQueryAckRetries==1&&calls==prior+3);
  acknowledgedQueryChunk=1;updateQueryReply();assert(!locked&&!pendingQueryReply);
 }
 '''
